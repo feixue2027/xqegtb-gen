@@ -1,0 +1,5512 @@
+// generator.cpp - see generator.h
+#include "generator.h"
+#include "dtm_repetition.h"
+#include "invalid_pack.h"
+#include "pawn_slicer.h"
+#include "solver_bitmap.h"
+#include "solver_external.h"
+#include "thread_pool.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <queue>
+#include <set>
+#include <sys/stat.h>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/statvfs.h>
+#endif
+
+namespace xq {
+
+// ---------------------------------------------------------------------------
+// Profiler & File helpers
+// ---------------------------------------------------------------------------
+bool prof_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("XQ_PROF");
+        if (!v || !*v) return true; // ON by default; set XQ_PROF=0 to silence
+        return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0);
+    }();
+    return on;
+}
+
+void prof_mark(const char* tag) {
+    if (!prof_enabled()) return;
+    static std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - last).count();
+    std::fprintf(stderr, "[prof] %-14s %9.1f ms\n", tag, ms);
+    std::fflush(stderr);
+    last = now;
+}
+
+bool file_exists_nonempty(const std::string& path) {
+#ifdef _WIN32
+    struct _stat64 st;
+    return _stat64(path.c_str(), &st) == 0 && st.st_size > 0;
+#else
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && st.st_size > 0;
+#endif
+}
+
+void parallel_for(uint64_t begin, uint64_t end, uint64_t grain,
+                  int threads, const std::function<void(uint64_t, uint64_t)>& fn) {
+    fast_parallel_for(begin, end, grain, threads, fn);
+}
+
+std::string format_info_board_text(const Board& b, int stream) {
+    std::string out;
+    out.reserve(64);
+    for (int r = 9; r >= 0; --r) {
+        int empty = 0;
+        for (int f = 0; f < 9; ++f) {
+            const uint8_t pc = b.sq[r * 9 + (8 - f)];
+            if (!pc) { ++empty; continue; }
+            if (empty) { out.push_back((char)('0' + empty)); empty = 0; }
+            const char t = "?KRNCABP"[piece_type(pc)];
+            out.push_back(side_of(pc) ? (char)(t + 32) : t);
+        }
+        if (empty) out.push_back((char)('0' + empty));
+        if (r) out.push_back('/');
+    }
+    out += (stream == 0) ? " w" : " b";
+    return out;
+}
+
+void build_capture_targets(const MaterialSignature& sig, DepStore& deps, int threads,
+                           CaptureTarget out[16]) {
+    for (int pc = 0; pc < 16; ++pc) out[pc] = {};
+    for (int side = 0; side < 2; ++side) {
+        for (uint8_t pt = 1; pt <= 7; ++pt) {
+            const uint8_t pc = make_piece(side, pt);
+            if (pt == PT_K) { out[pc].isKing = true; continue; }
+            const auto& sm = (side == kRed) ? sig.red : sig.black;
+            uint8_t cnt = 0;
+            switch (pt) {
+            case QA: cnt = sm.advisor; break;
+            case QB: cnt = sm.bishop; break;
+            case QN: cnt = sm.knight; break;
+            case QR: cnt = sm.rook; break;
+            case QC: cnt = sm.cannon; break;
+            case QP: cnt = sm.pawn; break;
+            }
+            if (cnt == 0) continue;
+            const MaterialSignature red = material_after_capture(sig, pc);
+            const bool has = red.red.rook || red.red.knight || red.red.cannon || red.red.pawn ||
+                             red.black.rook || red.black.knight || red.black.cannon || red.black.pawn;
+            if (!has) continue;
+            bool flipped = false;
+            const MaterialSignature canon = canonical_material(red, &flipped);
+            out[pc].dep = deps.ensure_loaded(canon, threads);
+            out[pc].flipped = flipped;
+        }
+    }
+}
+
+namespace {
+
+inline bool bm_get(const uint8_t* bm, uint64_t i) {
+    return (bm[i >> 3] >> (i & 7)) & 1u;
+}
+inline void bm_set(uint8_t* bm, uint64_t i) {
+    bm[i >> 3] |= (uint8_t)(1u << (i & 7));
+}
+inline void bm_clear(uint8_t* bm, uint64_t i) {
+    bm[i >> 3] &= (uint8_t)~(1u << (i & 7));
+}
+inline bool bm_get(const std::vector<uint8_t>& bm, uint64_t i) { return bm_get(bm.data(), i); }
+inline void bm_set(std::vector<uint8_t>& bm, uint64_t i) { bm_set(bm.data(), i); }
+inline void bm_clear(std::vector<uint8_t>& bm, uint64_t i) { bm_clear(bm.data(), i); }
+
+// Atomic bitmap set-if-unset (returns true if we were the first to set bit i).
+inline bool bm_atomic_set(std::atomic<uint8_t>* bm, uint64_t i) {
+    const uint8_t mask = (uint8_t)(1u << (i & 7));
+    if (bm[i >> 3].load(std::memory_order_relaxed) & mask) return false;
+    return (bm[i >> 3].fetch_or(mask, std::memory_order_relaxed) & mask) == 0;
+}
+
+inline uint8_t wdl_get2(const uint8_t* wdl, uint64_t i) {
+    return (wdl[i >> 2] >> ((i & 3) * 2)) & 3u;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// TableCtx (preserved for backward compatibility with tools/*)
+// ---------------------------------------------------------------------------
+bool TableCtx::build(const MaterialSignature& s, bool sym, int threads, bool buildValidity) {
+    sig = s;
+    symmetric = sym;
+    auto cfgOpt = build_rank_config(sig);
+    if (!cfgOpt) return false;
+    cfg = *cfgOpt;
+    count = cfg.logicalEntryCount;
+
+    activeGroups.assign(cfg.activeGroups.begin(),
+                        cfg.activeGroups.begin() + cfg.activeGroupCount);
+    activeCount = cfg.activeGroupCount;
+    for (int g = 0; g < 10; ++g) stride[g] = cfg.stride[g];
+    rank2sq.resize(10);
+    pieceCode.resize(10);
+    groupSide.resize(10);
+
+    for (uint8_t idx = 0; idx < activeCount; ++idx) {
+        const uint8_t g = activeGroups[idx];
+        const GroupDesc* d = cfg.desc[g];
+        const uint8_t side = (g >= 5) ? kBlack : kRed;
+        groupSide[g] = side;
+        const uint64_t radix = (g == cfg.pivotGroup) ? d->canonicalCount : d->validCount;
+        rank2sq[g].resize((size_t)radix);
+        pieceCode[g].resize((size_t)radix);
+        for (const Combo& c : d->combos) {
+            if (c.normalRank >= radix) continue;
+            rank2sq[g][c.normalRank] = c.squares;
+            auto& codes = pieceCode[g][c.normalRank];
+            codes.resize(c.squares.size());
+            for (size_t i = 0; i < c.squares.size(); ++i) codes[i] = d->pieceType[i];
+        }
+    }
+
+    const size_t bytes = (size_t)((count + 7) / 8);
+    for (int s2 = 0; s2 < 2; ++s2) {
+        valid[s2].assign(bytes, 0);
+        dtc[s2].assign((size_t)count, 0);
+        dtm[s2].assign((size_t)count, 0);
+        wdl[s2].assign((size_t)((count + 3) / 4), 0);
+    }
+
+    if (!buildValidity) return true;
+
+    fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+        Board b;
+        for (uint64_t i = lo; i < hi; ++i) {
+            if (!build_board(i, b) || b.kings_facing()) continue;
+            for (int s2 = 0; s2 < 2; ++s2) {
+                const int mySide = s2 == 0 ? kRed : kBlack;
+                const int oppSide = mySide ^ 1;
+                if (b.kingPos[oppSide] >= 0 && b.attacked(b.kingPos[oppSide], mySide)) continue;
+                bm_set(valid[s2], i);
+            }
+        }
+    });
+    return true;
+}
+
+bool TableCtx::build_board(uint64_t index, Board& b) const {
+    b.clear();
+    for (uint8_t idx = 0; idx < activeCount; ++idx) {
+        const uint8_t g = activeGroups[idx];
+        const uint64_t radix = rank2sq[g].size();
+        const uint64_t rank = (index / stride[g]) % radix;
+        const auto& squares = rank2sq[g][(size_t)rank];
+        if (squares.empty()) return false;
+        const auto& codes = pieceCode[g][(size_t)rank];
+        for (size_t i = 0; i < squares.size(); ++i) {
+            if (b.sq[squares[i]] != 0) return false;
+            b.put(squares[i], codes[i]);
+        }
+    }
+    return true;
+}
+
+bool TableCtx::board_to_index(const Board& b, int /*stream*/, uint64_t& index) const {
+    return rank_config_board_to_index(cfg, b, index);
+}
+
+uint16_t TableCtx::lookup_code(const uint16_t* values, int stream, const Board& b) const {
+    uint64_t idx;
+    if (!board_to_index(b, stream, idx)) return 0xFFFF;
+    if (!bm_get(valid[stream], idx)) return 0xFFFF;
+    return values[stream * count + idx];
+}
+
+// ---------------------------------------------------------------------------
+// Dependency closure & refcounts
+// ---------------------------------------------------------------------------
+namespace {
+
+void collect_deps(const MaterialSignature& sig,
+                  std::vector<MaterialSignature>& order,
+                  std::set<uint64_t>& seen) {
+    const uint64_t key = pack_material_key(sig);
+    if (seen.count(key)) return;
+    seen.insert(key);
+
+    auto try_drop = [&](MaterialSignature red) {
+        const bool has = red.red.rook || red.red.knight || red.red.cannon || red.red.pawn ||
+                         red.black.rook || red.black.knight || red.black.cannon || red.black.pawn;
+        if (!has) return;
+        collect_deps(canonical_material(red, nullptr), order, seen);
+    };
+    if (sig.red.advisor) { auto r = sig; --r.red.advisor; try_drop(r); }
+    if (sig.red.bishop)  { auto r = sig; --r.red.bishop;  try_drop(r); }
+    if (sig.red.knight)  { auto r = sig; --r.red.knight;  try_drop(r); }
+    if (sig.red.rook)    { auto r = sig; --r.red.rook;    try_drop(r); }
+    if (sig.red.cannon)  { auto r = sig; --r.red.cannon;  try_drop(r); }
+    if (sig.red.pawn)    { auto r = sig; --r.red.pawn;    try_drop(r); }
+    if (sig.black.advisor) { auto r = sig; --r.black.advisor; try_drop(r); }
+    if (sig.black.bishop)  { auto r = sig; --r.black.bishop;  try_drop(r); }
+    if (sig.black.knight)  { auto r = sig; --r.black.knight;  try_drop(r); }
+    if (sig.black.rook)    { auto r = sig; --r.black.rook;    try_drop(r); }
+    if (sig.black.cannon)  { auto r = sig; --r.black.cannon;  try_drop(r); }
+    if (sig.black.pawn)    { auto r = sig; --r.black.pawn;    try_drop(r); }
+
+    order.push_back(sig);
+}
+
+std::set<uint64_t> direct_child_keys(const MaterialSignature& sig) {
+    std::set<uint64_t> out;
+    auto add = [&](MaterialSignature r) {
+        const bool has = r.red.rook || r.red.knight || r.red.cannon || r.red.pawn ||
+                         r.black.rook || r.black.knight || r.black.cannon || r.black.pawn;
+        if (!has) return;
+        out.insert(pack_material_key(canonical_material(r, nullptr)));
+    };
+    if (sig.red.advisor) { auto r = sig; --r.red.advisor; add(r); }
+    if (sig.red.bishop)  { auto r = sig; --r.red.bishop;  add(r); }
+    if (sig.red.knight)  { auto r = sig; --r.red.knight;  add(r); }
+    if (sig.red.rook)    { auto r = sig; --r.red.rook;    add(r); }
+    if (sig.red.cannon)  { auto r = sig; --r.red.cannon;  add(r); }
+    if (sig.red.pawn)    { auto r = sig; --r.red.pawn;    add(r); }
+    if (sig.black.advisor) { auto r = sig; --r.black.advisor; add(r); }
+    if (sig.black.bishop)  { auto r = sig; --r.black.bishop;  add(r); }
+    if (sig.black.knight)  { auto r = sig; --r.black.knight;  add(r); }
+    if (sig.black.rook)    { auto r = sig; --r.black.rook;    add(r); }
+    if (sig.black.cannon)  { auto r = sig; --r.black.cannon;  add(r); }
+    if (sig.black.pawn)    { auto r = sig; --r.black.pawn;    add(r); }
+    return out;
+}
+
+} // namespace
+
+std::vector<MaterialSignature> dependency_closure(const std::vector<MaterialSignature>& targets) {
+    std::vector<MaterialSignature> order;
+    std::set<uint64_t> seen;
+    for (const auto& sig : targets) collect_deps(canonical_material(sig, nullptr), order, seen);
+    return order;
+}
+
+bool needs_reference_rules(const MaterialSignature&) { return false; }
+
+// ---------------------------------------------------------------------------
+// Backend A: Compact in-place u16 code + u8 degree counter + dense-layer scan
+//            + batch software prefetch + symmetric single-stream support
+// ---------------------------------------------------------------------------
+namespace {
+
+struct RetroSeed {
+    uint16_t quiet = 0, shortest = 0, longest = 0;
+    bool blocked = false;
+
+    inline uint16_t code(bool dtm) const {
+        if (shortest) return (uint16_t)(kWin | (dtm ? shortest : 2));
+        if (blocked) return (uint16_t)kBlocked;
+        if (!quiet) return (uint16_t)((dtm ? longest : 0) + 1);
+        return (uint16_t)(kPending | (dtm ? longest : 0));
+    }
+    inline uint8_t deg() const {
+        if (shortest || blocked || !quiet) return 0xFFu;
+        return (uint8_t)quiet;
+    }
+};
+
+template<class Index, bool SingleStream>
+class CompactBuckets {
+    static constexpr int kStreams = SingleStream ? 1 : 2;
+    struct Work {
+        std::vector<std::vector<Index>> bucket[kStreams];
+        Work() {
+            for (int s = 0; s < kStreams; ++s) bucket[s].resize(kDistance + 1);
+        }
+    };
+
+    const uint64_t count_;
+    const int threads_;
+    const size_t denseThreshold_;
+    const bool embedDeg_;
+    std::vector<Work> work_;
+    std::atomic<bool> dense_[kStreams][kDistance + 1];
+    LargeBuf<uint16_t> code_[kStreams];
+    LargeBuf<uint8_t> deg_[kStreams];
+    std::atomic<bool> overflow_{false};
+
+public:
+    CompactBuckets(uint64_t n, int t, bool premarkDtcDense, bool embedDegInCode = false)
+        : count_(n), threads_(std::max(1, t)),
+          denseThreshold_(std::max<size_t>(
+              4096, (size_t)(n / (uint64_t(std::max(1, t)) * (sizeof(Index) == 8 ? 256ull : 32ull))))),
+          embedDeg_(embedDegInCode),
+          work_(std::max(1, t)) {
+        for (int s = 0; s < kStreams; ++s) {
+            code_[s].allocate((size_t)n, false);
+            if (!embedDeg_) deg_[s].allocate((size_t)n, false);
+            for (uint32_t d = 0; d <= kDistance; ++d)
+                dense_[s][d].store(false, std::memory_order_relaxed);
+            if (premarkDtcDense && n >= 65536) {
+                dense_[s][1].store(true, std::memory_order_relaxed);
+                dense_[s][2].store(true, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // Zero-copy adoption constructor for dual-seeded DTM: takes ownership of
+    // pre-populated `adoptCode` and `adoptDeg` directly (eliminates 6*N transient spike!).
+    CompactBuckets(uint64_t n, int t, bool premarkDtcDense,
+                   LargeBuf<uint16_t> (&adoptCode)[2],
+                   LargeBuf<uint8_t> (&adoptDeg)[2])
+        : count_(n), threads_(std::max(1, t)),
+          denseThreshold_(std::max<size_t>(
+              4096, (size_t)(n / (uint64_t(std::max(1, t)) * (sizeof(Index) == 8 ? 256ull : 32ull))))),
+          embedDeg_(false),
+          work_(std::max(1, t)) {
+        for (int s = 0; s < kStreams; ++s) {
+            code_[s] = std::move(adoptCode[s]);
+            deg_[s] = std::move(adoptDeg[s]);
+            for (uint32_t d = 0; d <= kDistance; ++d)
+                dense_[s][d].store(false, std::memory_order_relaxed);
+            if (premarkDtcDense && n >= 65536) {
+                dense_[s][1].store(true, std::memory_order_relaxed);
+                dense_[s][2].store(true, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // Populate initial distance buckets via read-only scan over adopted `code_`.
+    void build_initial_buckets() {
+        std::atomic<uint64_t> next{0};
+        parallel_workers(threads_, [&](int tid) {
+            constexpr uint64_t batch = 4096;
+            for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count_;) {
+                const uint64_t stop = std::min(count_, start + batch);
+                for (int s = 0; s < kStreams; ++s) {
+                    const uint16_t* cArr = code_[s].data();
+                    for (uint64_t i = start; i < stop; ++i) {
+                        const uint16_t c = cArr[i];
+                        if (c < kPending) {
+                            const uint32_t d = c & kDistance;
+                            if (!dense_[s][d].load(std::memory_order_relaxed)) {
+                                auto& b = work_[tid].bucket[s][d];
+                                b.push_back((Index)i);
+                                if (b.size() >= denseThreshold_) {
+                                    dense_[s][d].store(true, std::memory_order_relaxed);
+                                    std::vector<Index>().swap(b);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    inline void seed(int worker, int side, Index i, uint16_t c, uint8_t dg) {
+        if (embedDeg_) {
+            if (c == kPending) c = (uint16_t)(kPending | dg);
+            atomic_u16_store_relaxed(&code_[side][i], c);
+        } else {
+            atomic_u16_store_relaxed(&code_[side][i], c);
+            atomic_u8_store_relaxed(&deg_[side][i], dg);
+        }
+        if (c < kPending) {
+            const uint32_t d = c & kDistance;
+            if (!dense_[side][d].load(std::memory_order_relaxed)) {
+                auto& b = work_[worker].bucket[side][d];
+                b.push_back(i);
+                if (b.size() >= denseThreshold_) {
+                    dense_[side][d].store(true, std::memory_order_relaxed);
+                    std::vector<Index>().swap(b);
+                }
+            }
+        }
+    }
+
+    // Solve strictly in-place: transfers `code_[s]` directly into `outPlanes[s]`
+    // with ZERO copy and ZERO transient +2 B/index memory spike!
+    bool solve(const RetroLayout& layout, LargeBuf<uint16_t> (&outPlanes)[2], bool dtm,
+               LargeBuf<uint8_t> (*unresolvedOut)[2] = nullptr,
+               uint32_t* maxDirectOut = nullptr,
+               bool keepInvalidSentinel = false) {
+        struct Task { const Index* data; size_t size; int side; };
+        std::vector<Task> tasks;
+        constexpr size_t batch = 512;
+
+        auto process_node = [&](int tid, int s, Index i, uint32_t d) {
+            const uint16_t c = atomic_u16_load_relaxed(&code_[s][i]);
+            if (c >= kPending || (c & kDistance) != d) return; // superseded capture win
+            const bool win = (c & kWin) != 0;
+            const uint16_t newWin = (uint16_t)(kWin | (d + 1));
+            const int pred = SingleStream ? 0 : (s ^ 1);
+
+            Index preds[256];
+            int np = 0;
+            auto collect = [&](Index pi) {
+                if (np < 256) {
+                    preds[np++] = pi;
+                    prefetch_w(&code_[pred][pi]);
+                    if (win && !embedDeg_) prefetch_w(&deg_[pred][pi]);
+                }
+            };
+            if (SingleStream) layout.predecessors_sym(i, collect);
+            else layout.predecessors(i, pred, collect);
+
+            auto push_dest = [&](uint32_t nd, Index pi) {
+                if (dense_[pred][nd].load(std::memory_order_relaxed)) return;
+                auto& b = work_[tid].bucket[pred][nd];
+                b.push_back(pi);
+                if (b.size() >= denseThreshold_) {
+                    dense_[pred][nd].store(true, std::memory_order_relaxed);
+                    std::vector<Index>().swap(b);
+                }
+            };
+
+            uint16_t* pCode = code_[pred].data();
+            uint8_t* pDeg = embedDeg_ ? nullptr : deg_[pred].data();
+            for (int k = 0; k < np; ++k) {
+                const Index pi = preds[k];
+                if (!win) {
+                    uint16_t state = atomic_u16_load_relaxed(&pCode[pi]);
+                    for (;;) {
+                        if (state == kInvalid) break;
+                        if (state < kPending && (!(state & kWin) || (state & kDistance) <= d + 1))
+                            break;
+                        if (d == kDistance) { overflow_.store(true, std::memory_order_relaxed); break; }
+                        if (atomic_u16_cas_weak(&pCode[pi], state, newWin)) {
+                            push_dest(d + 1, pi);
+                            break;
+                        }
+                    }
+                } else if (embedDeg_) {
+                    uint16_t state = atomic_u16_load_relaxed(&pCode[pi]);
+                    for (;;) {
+                        if (state <= kPending || state >= kInvalid) break;
+                        const uint16_t rem = (uint16_t)(state - kPending);
+                        if (rem == 1) {
+                            if (d + 1 > kDistance) { overflow_.store(true, std::memory_order_relaxed); break; }
+                            if (atomic_u16_cas_weak(&pCode[pi], state, (uint16_t)(d + 1))) {
+                                push_dest(d + 1, pi);
+                                break;
+                            }
+                        } else {
+                            if (atomic_u16_cas_weak(&pCode[pi], state, (uint16_t)(state - 1))) break;
+                        }
+                    }
+                } else {
+                    uint16_t state = atomic_u16_load_relaxed(&pCode[pi]);
+                    if (state < kPending || state >= kInvalid) continue;
+                    const uint8_t curDeg = atomic_u8_load_relaxed(&pDeg[pi]);
+                    if (curDeg == 0 || curDeg == 0xFFu) continue;
+                    const uint8_t prev = atomic_u8_fetch_sub_acq_rel(&pDeg[pi], 1);
+                    if (prev != 1) continue;
+                    state = atomic_u16_load_acquire(&pCode[pi]);
+                    for (;;) {
+                        if (state < kPending || state >= kInvalid) break;
+                        const uint32_t newLoss = std::max(d, uint32_t(state & kDistance)) + 1;
+                        if (newLoss > kDistance) { overflow_.store(true, std::memory_order_relaxed); break; }
+                        if (atomic_u16_cas_weak(&pCode[pi], state, (uint16_t)newLoss)) {
+                            push_dest(newLoss, pi);
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+
+        for (uint32_t d = 1; d <= kDistance; ++d) {
+            for (int s = 0; s < kStreams; ++s) {
+                if (!dense_[s][d].load(std::memory_order_relaxed)) continue;
+                for (auto& w : work_) std::vector<Index>().swap(w.bucket[s][d]);
+                std::atomic<uint64_t> next{0};
+                parallel_workers(threads_, [&](int tid) {
+                    constexpr uint64_t chunk = 4096;
+                    const uint16_t* cArr = code_[s].data();
+                    for (uint64_t start; (start = next.fetch_add(chunk, std::memory_order_relaxed)) < count_;) {
+                        const uint64_t stop = std::min(count_, start + chunk);
+                        for (uint64_t i = start; i < stop; ++i) {
+                            const uint16_t c = atomic_u16_load_relaxed(&cArr[i]);
+                            if (c < kPending && (c & kDistance) == d)
+                                process_node(tid, s, (Index)i, d);
+                        }
+                    }
+                });
+            }
+
+            tasks.clear();
+            for (int s = 0; s < kStreams; ++s) {
+                if (dense_[s][d].load(std::memory_order_relaxed)) continue;
+                for (auto& w : work_) {
+                    const auto& items = w.bucket[s][d];
+                    for (size_t i = 0; i < items.size(); i += batch)
+                        tasks.push_back({items.data() + i, std::min(batch, items.size() - i), s});
+                }
+            }
+            if (!tasks.empty()) {
+                std::atomic<size_t> next{0};
+                const int workers = (int)std::min<size_t>((size_t)threads_, tasks.size());
+                parallel_workers(workers, [&](int tid) {
+                    for (size_t t; (t = next.fetch_add(1, std::memory_order_relaxed)) < tasks.size();) {
+                        const auto& tk = tasks[t];
+                        for (size_t k = 0; k < tk.size; ++k)
+                            process_node(tid, tk.side, tk.data[k], d);
+                    }
+                });
+                for (auto& w : work_)
+                    for (int s = 0; s < kStreams; ++s)
+                        std::vector<Index>().swap(w.bucket[s][d]);
+            }
+        }
+
+        // Degree counters and work queues are no longer needed -> free immediately!
+        work_.clear();
+        for (int s = 0; s < kStreams; ++s) deg_[s].reset();
+
+        // Zero-copy strictly IN-PLACE conversion of `code_[s]` -> `outPlanes[s]`!
+        if (unresolvedOut) {
+            const size_t bmBytes = (size_t)((count_ + 7) / 8);
+            for (int s = 0; s < kStreams; ++s) (*unresolvedOut)[s].allocate(bmBytes, true);
+            std::atomic<uint32_t> maxD{0};
+            for (int s = 0; s < kStreams; ++s) {
+                uint16_t* arr = code_[s].data();
+                uint8_t* unres = (*unresolvedOut)[s].data();
+                fast_parallel_for(0, count_, 4096, threads_, [&](uint64_t lo, uint64_t hi) {
+                    uint32_t localMax = 0;
+                    for (uint64_t i = lo; i < hi; ++i) {
+                        const uint16_t c = arr[i];
+                        if (c == kInvalid) {
+                            arr[i] = 0xFFFFu;
+                        } else if (c < kPending) {
+                            const uint32_t d = std::min<uint32_t>(c & kDistance, 0x3FCu);
+                            arr[i] = (uint16_t)d;
+                            if (d > localMax) localMax = d;
+                        } else {
+                            arr[i] = (c == kBlocked) ? 0x4000u : 0u;
+                            bm_set(unres, i);
+                        }
+                    }
+                    uint32_t prev = maxD.load(std::memory_order_relaxed);
+                    while (localMax > prev &&
+                           !maxD.compare_exchange_weak(prev, localMax, std::memory_order_relaxed)) {}
+                });
+                outPlanes[s] = std::move(code_[s]);
+            }
+            if (maxDirectOut) *maxDirectOut = maxD.load(std::memory_order_relaxed);
+        } else {
+            for (int s = 0; s < kStreams; ++s) {
+                uint16_t* arr = code_[s].data();
+                fast_parallel_for(0, count_, 4096, threads_, [&](uint64_t lo, uint64_t hi) {
+                    if (keepInvalidSentinel) {
+                        for (uint64_t i = lo; i < hi; ++i) {
+                            const uint16_t c = arr[i];
+                            if (c == kInvalid) arr[i] = 0xFFFFu;
+                            else arr[i] = (c < kPending) ? (uint16_t)(dtm ? c : (c & kDistance)) : 0u;
+                        }
+                    } else {
+                        for (uint64_t i = lo; i < hi; ++i) {
+                            const uint16_t c = arr[i];
+                            arr[i] = (c < kPending) ? (uint16_t)(dtm ? c : (c & kDistance)) : 0u;
+                        }
+                    }
+                });
+                outPlanes[s] = std::move(code_[s]);
+            }
+        }
+        return !overflow_.load(std::memory_order_relaxed);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Native 18.2 DTC cycle adjudication (supports both 2-stream & SingleStream)
+// ---------------------------------------------------------------------------
+static uint16_t encode_dtc_word(int loop, uint32_t step, bool expand127) {
+    if (!expand127) {
+        const int l = std::min(loop, 0x3f);
+        const uint32_t s = std::min<uint32_t>(step, 0x3fc);
+        return (uint16_t)((l << 10) + s);
+    }
+    const int l = std::min(loop, 0x7f);
+    const uint32_t s = std::min<uint32_t>(step, 0x1fe);
+    uint16_t v = (uint16_t)((l << 10) + s);
+    if (l >= 0x40) v = (uint16_t)(v + 0x200);
+    return v;
+}
+
+template<class Index, bool SingleStream>
+void adjudicate_dtc_impl(const RetroLayout& layout,
+                         LargeBuf<uint16_t> (&dtc)[2],
+                         LargeBuf<uint8_t> (&unresolved)[2],
+                         uint32_t maxDirectDtc, int threads,
+                         uint8_t& dtcLoopOut, bool& dtcExpand127Out) {
+    constexpr int kStreams = SingleStream ? 1 : 2;
+    const uint64_t count = layout.count;
+    const size_t bmBytes = (size_t)((count + 7) / 8);
+
+    using AdjClock = std::chrono::steady_clock;
+    const auto tAdjInitStart = AdjClock::now();
+
+    auto get_child = [&](uint64_t idx, const RetroLayout::Position& p, uint32_t move) -> uint64_t {
+        if (SingleStream) return layout.quiet_child_sym(p, move);
+        return layout.quiet_child(idx, p, move);
+    };
+    auto get_child_slot = [&](uint64_t idx, const RetroLayout::Position& p,
+                              uint8_t grp, uint8_t slot, int to) -> uint64_t {
+        if (SingleStream) return layout.quiet_child_sym_slot(p, grp, slot, to);
+        return layout.quiet_child_slot(idx, p, grp, slot, to);
+    };
+    auto get_child_dual = [&](uint64_t idx, const RetroLayout::Position& p, uint32_t move, uint64_t out[2]) -> int {
+        if (SingleStream) return layout.quiet_child_sym_dual(p, move, out);
+        return layout.quiet_child_dual(idx, p, move, out);
+    };
+    auto get_child_dual_slot = [&](uint64_t idx, const RetroLayout::Position& p,
+                                   uint8_t grp, uint8_t slot, int to, uint64_t out[2]) -> int {
+        if (SingleStream) return layout.quiet_child_sym_dual_slot(p, grp, slot, to, out);
+        return layout.quiet_child_dual_slot(idx, p, grp, slot, to, out);
+    };
+    const bool canOdometer = (layout.activeCount >= 2 && layout.group[layout.activeGroups[0]].stride == 1);
+
+    // Step 1: init_check_chase (odometer decode + active-piece chase/check scan, zero extra RAM!)
+    std::atomic<bool> anyMarkedAtom{false};
+    for (int side = 0; side < kStreams; ++side) {
+        const int opp = SingleStream ? 0 : (side ^ 1);
+        std::atomic<uint64_t> next{0};
+        parallel_workers(threads, [&](int) {
+            constexpr uint64_t batch = 4096;
+            const uint8_t* unSide = unresolved[side].data();
+            const uint8_t* unOpp = unresolved[opp].data();
+            uint16_t* dtcSide = dtc[side].data();
+            uint16_t* dtcOpp = dtc[opp].data();
+            bool locMarked = false;
+            auto eval_adj_init = [&](uint64_t i, const RetroLayout::Position& p) {
+                const auto& b = p.board;
+                if (!layout.in_check(p, p.occupied, side, b.kingPos[side])) {
+                    uint32_t oppChase[64];
+                    int nOppChase = 0;
+                    layout.for_each_pseudo_pos(p, side ^ 1, [&](uint8_t, uint8_t, int from, int to, uint8_t cap, uint8_t) {
+                        if (cap && has_chase_capture_on(b, from, to) && nOppChase < 64)
+                            oppChase[nOppChase++] = make_move(from, to);
+                    });
+                    if (nOppChase == 0) return;
+                    uint32_t legalQuiet[256];
+                    int nQuiet = 0;
+                    layout.for_each_legal_move(
+                        p, side,
+                        [](uint8_t, int, int) {},
+                        [&](uint8_t, uint8_t, int from, int to) {
+                            if (nQuiet < 256) legalQuiet[nQuiet++] = make_move(from, to);
+                        });
+                    if (nQuiet == 0) return;
+                    uint32_t moves[256];
+                    const int nm = gen_chase_escape_candidates_fast(b, oppChase, nOppChase, legalQuiet, nQuiet, moves, 256);
+                    bool markedSelf = false;
+                    for (int k = 0; k < nm; ++k) {
+                        uint64_t ch[2];
+                        const int nc = get_child_dual(i, p, moves[k], ch);
+                        for (int q = 0; q < nc; ++q) {
+                            if (bm_get(unOpp, ch[q])) {
+                                atomic_u16_or_relaxed(&dtcOpp[ch[q]], 0x1100u);
+                                markedSelf = true;
+                            }
+                        }
+                    }
+                    if (markedSelf) {
+                        atomic_u16_or_relaxed(&dtcSide[i], 0x0600u);
+                        locMarked = true;
+                    }
+                } else {
+                    bool markedSelf = false;
+                    layout.for_each_legal_move(
+                        p, side,
+                        [](uint8_t, int, int) {},
+                        [&](uint8_t grp, uint8_t slot, int, int to) {
+                            uint64_t ch[2];
+                            const int nc = get_child_dual_slot(i, p, grp, slot, to, ch);
+                            for (int q = 0; q < nc; ++q) {
+                                if (bm_get(unOpp, ch[q])) {
+                                    atomic_u16_or_relaxed(&dtcOpp[ch[q]], 0x2040u);
+                                    markedSelf = true;
+                                }
+                            }
+                        });
+                    if (markedSelf) {
+                        atomic_u16_or_relaxed(&dtcSide[i], 0x0880u);
+                        locMarked = true;
+                    }
+                }
+            };
+            for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                const uint64_t stop = std::min(count, start + batch);
+                if (canOdometer) {
+                    const uint8_t g0 = layout.activeGroups[0];
+                    const auto& gr0 = layout.group[g0];
+                    const uint64_t r0Radix = gr0.radix;
+                    const uint8_t n0 = gr0.pieceCount;
+                    uint64_t curIdx = start;
+                    while (curIdx < stop) {
+                        uint64_t r0Start = 0;
+                        const uint64_t outerIdx = gr0.radixDiv.divmod(curIdx, r0Start);
+                        const uint64_t runLen = std::min<uint64_t>(r0Radix - r0Start, stop - curIdx);
+                        bool anyUnres = false;
+                        for (uint64_t u = 0; u < runLen; ++u) {
+                            if (bm_get(unSide, curIdx + u)) { anyUnres = true; break; }
+                        }
+                        if (!anyUnres) { curIdx += runLen; continue; }
+                        RetroLayout::Position p;
+                        if (!layout.decode_outer<true>(outerIdx, p)) { curIdx += runLen; continue; }
+                        const Squares outerOcc = p.occupied;
+                        const int8_t outerK0 = p.board.kingPos[0], outerK1 = p.board.kingPos[1];
+                        const uint8_t outerAtk0 = p.attackCount[0], outerAtk1 = p.attackCount[1];
+                        for (uint64_t u = 0; u < runLen; ++u, ++curIdx) {
+                            if (!bm_get(unSide, curIdx)) continue;
+                            const uint16_t r0 = (uint16_t)(r0Start + u);
+                            const uint8_t* sqs0 = gr0.sqs[r0].sq;
+                            p.rank[g0] = r0;
+                            for (uint8_t k = 0; k < n0; ++k) {
+                                const uint8_t sq = sqs0[k], code = gr0.pieceType[k];
+                                p.board.sq[sq] = code;
+                                p.occupied.toggle(sq);
+                                const uint8_t t = piece_type(code);
+                                const int sd = side_of(code);
+                                if (t == QK) p.board.kingPos[sd] = (int8_t)sq;
+                                else if (t <= QC || t == QP) p.attackers[sd][p.attackCount[sd]++] = sq;
+                            }
+                            eval_adj_init(curIdx, p);
+                            for (uint8_t k = 0; k < n0; ++k) p.board.sq[sqs0[k]] = 0;
+                            p.occupied = outerOcc;
+                            p.board.kingPos[0] = outerK0; p.board.kingPos[1] = outerK1;
+                            p.attackCount[0] = outerAtk0; p.attackCount[1] = outerAtk1;
+                        }
+                    }
+                } else {
+                    for (uint64_t i = start; i < stop; ++i) {
+                        if (!bm_get(unSide, i)) continue;
+                        RetroLayout::Position p;
+                        layout.decode<true>(i, p);
+                        eval_adj_init(i, p);
+                    }
+                }
+            }
+            if (locMarked) anyMarkedAtom.store(true, std::memory_order_relaxed);
+        });
+    }
+    const auto tAdjInitEnd = AdjClock::now();
+    const bool anyMarked = anyMarkedAtom.load(std::memory_order_relaxed);
+
+    int loop = 0;
+    bool expand127 = false;
+    if (!anyMarked) {
+        fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+            for (int s = 0; s < kStreams; ++s)
+                for (uint64_t i = lo; i < hi; ++i)
+                    if (dtc[s][i] == 0xFFFFu || bm_get(unresolved[s].data(), i) || (dtc[s][i] & 0x3FFu) == 0)
+                        dtc[s][i] = 0;
+        });
+        dtcLoopOut = 0;
+        dtcExpand127Out = false;
+        return;
+    }
+
+    auto is_not_known_win = [&](int s, uint64_t idx, uint16_t distMask) -> bool {
+        if (bm_get(unresolved[s].data(), idx)) return true;
+        const uint16_t w = dtc[s][idx];
+        return (w & distMask) == 0 || (w & 1u) != 0;
+    };
+
+    auto prune_attacker = [&](int side, uint64_t idx, uint16_t& w, int mode, uint16_t distMask) -> bool {
+        const int opp = SingleStream ? 0 : (side ^ 1);
+        const int oppColor = side ^ 1;
+        if (w & 0x4000u) {
+            bool cleared = false;
+            if ((w & 0x0040u) && !(w & 0x0080u)) { w &= ~0x0040u; cleared = true; }
+            if ((w & 0x0100u) && !(w & 0x0200u)) { w &= ~0x0100u; cleared = true; }
+            if (cleared) return true;
+        }
+        RetroLayout::Position p;
+        layout.decode<true>(idx, p);
+        const Board& b = p.board;
+
+        const bool bothCheck = (w & 0x00C0u) == 0x00C0u;
+        const bool bothChase = (w & 0x0300u) == 0x0300u;
+
+        if (bothCheck) {
+            bool hasMutualCheck = false, hasNonEvading = false, hasCheckingOnly = false;
+            int evadingCount = 0;
+            layout.for_each_pseudo_pos(p, side, [&](uint8_t grp, uint8_t slot, int, int to, uint8_t cap, uint8_t) {
+                if (cap) return;
+                const uint64_t c = get_child_slot(idx, p, grp, slot, to);
+                if (c >= count) return;
+                const uint16_t cw = dtc[opp][c];
+                if (cw == 0xFFFFu) return;
+                const bool unres = bm_get(unresolved[opp].data(), c);
+                if (is_not_known_win(opp, c, distMask)) {
+                    if (!unres || !(cw & 0x0080u)) {
+                        hasNonEvading = true;
+                        if (mode == 2 && !hasCheckingOnly && unres && (cw & 0x0040u))
+                            hasCheckingOnly = true;
+                    } else {
+                        ++evadingCount;
+                    }
+                }
+                if (!hasMutualCheck && unres && (cw & 0x00C0u) == 0x00C0u)
+                    hasMutualCheck = true;
+            });
+            if (hasMutualCheck && (mode < 2 || !hasCheckingOnly)) return false;
+            if (hasNonEvading) { w &= ~0x0040u; return true; }
+            if (evadingCount > 0) return false;
+            if (w & 0x4000u) { w &= ~0x00C0u; return true; }
+            return false;
+        }
+
+        auto check_chase_moves = [&](const uint32_t* chaseMoves, int chaseCount, bool changed) -> bool {
+            if (chaseCount == 0) {
+                if (w & 0x4000u) { w &= ~0x0300u; return true; }
+                return changed;
+            }
+            ChaseTargets common = new_chase_targets(b, chaseMoves[0]);
+            for (int k = 1; k < chaseCount && common; ++k)
+                common.intersect(new_chase_targets(b, chaseMoves[k]));
+            if (!common) { w &= ~0x0100u; return true; }
+            if (mode == 0 || !layout.in_check(p, p.occupied, side, b.kingPos[side])) return changed;
+            const uint16_t* dtcDest = dtc[SingleStream ? 0 : side].data();
+            const uint8_t* unDest = unresolved[SingleStream ? 0 : side].data();
+            for (int k = 0; k < chaseCount; ++k) {
+                RetroLayout::Position p1;
+                uint64_t idx1 = 0;
+                bool mir1 = false;
+                if (!layout.make_quiet_pos(idx, p, chaseMoves[k], p1, idx1, mir1)) {
+                    w &= ~0x0100u; return true;
+                }
+                bool found = false;
+                layout.for_each_pseudo_pos(p1, oppColor, [&](uint8_t g2, uint8_t sl2, int from2, int to2, uint8_t cap2, uint8_t) {
+                    if (found || cap2) return;
+                    const uint64_t c2 = layout.quiet_child_slot(idx1, p1, g2, sl2, to2);
+                    if (c2 >= count) return;
+                    const uint16_t cw2 = dtcDest[c2];
+                    if (cw2 != 0xFFFFu && bm_get(unDest, c2) && (cw2 & 0x0100u)) {
+                        const uint32_t rm = make_move(from2, to2);
+                        if (!gives_check(p1.board, rm) && escaped_chase_targets(p1.board, rm))
+                            found = true;
+                    }
+                });
+                if (!found) { w &= ~0x0100u; return true; }
+            }
+            return changed;
+        };
+
+        if (bothChase) {
+            bool checkActive = (w & 0x0040u) != 0;
+            bool changed = false, hasMutualChase = false, hasNonEscaping = false, hasChasingNonEvade = false;
+            uint32_t chaseMoves[256];
+            int chaseCount = 0;
+            layout.for_each_pseudo_pos(p, side, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t) {
+                if (cap) return;
+                const uint32_t m = make_move(from, to);
+                const uint64_t c = get_child_slot(idx, p, grp, slot, to);
+                if (c >= count) return;
+                const uint16_t cw = dtc[opp][c];
+                if (cw == 0xFFFFu) return;
+                const bool unres = bm_get(unresolved[opp].data(), c);
+                const bool notWin = is_not_known_win(opp, c, distMask);
+                if (checkActive && notWin) {
+                    if (!unres || !(cw & 0x0080u)) { checkActive = false; changed = true; w &= ~0x0040u; }
+                }
+                if (notWin) {
+                    if (!unres || !(cw & 0x0200u)) {
+                        hasNonEscaping = true;
+                        if (mode == 2 && !hasChasingNonEvade && unres &&
+                            (cw & 0x0100u) && !(cw & 0x0080u) && escaped_chase_targets(b, m)) {
+                            hasChasingNonEvade = true;
+                        }
+                    } else if (chaseCount < 256) {
+                        chaseMoves[chaseCount++] = m;
+                    }
+                }
+                if (!hasMutualChase && unres && (cw & 0x0300u) == 0x0300u &&
+                    escaped_chase_targets(b, m) && new_chase_targets(b, m)) {
+                    hasMutualChase = true;
+                }
+            });
+            if (hasMutualChase && (mode < 2 || !hasChasingNonEvade)) return changed;
+            if (hasNonEscaping) { w &= ~0x0100u; return true; }
+            return check_chase_moves(chaseMoves, chaseCount, changed);
+        }
+
+        bool checkActive = (w & 0x0040u) != 0;
+        bool chaseActive = (w & 0x0100u) != 0;
+        bool changed = false;
+        int evadingCount = 0;
+        uint32_t chaseMoves[256];
+        int chaseCount = 0;
+        layout.for_each_pseudo_pos(p, side, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t) {
+            if (cap || (!checkActive && !chaseActive)) return;
+            const uint64_t c = get_child_slot(idx, p, grp, slot, to);
+            if (c >= count) return;
+            const uint16_t cw = dtc[opp][c];
+            if (cw == 0xFFFFu) return;
+            const bool unres = bm_get(unresolved[opp].data(), c);
+            const bool notWin = is_not_known_win(opp, c, distMask);
+            if (checkActive && notWin) {
+                if (!unres || !(cw & 0x0080u)) { checkActive = false; changed = true; w &= ~0x0040u; }
+                else ++evadingCount;
+            }
+            if (chaseActive && notWin) {
+                if (!unres || !(cw & 0x0200u)) { chaseActive = false; changed = true; w &= ~0x0100u; }
+                else if (chaseCount < 256) chaseMoves[chaseCount++] = make_move(from, to);
+            }
+        });
+        if (!checkActive && !chaseActive) return changed;
+        if (!chaseActive) {
+            if (!checkActive || evadingCount > 0) return changed;
+            if (w & 0x4000u) { w &= ~0x00C0u; return true; }
+            return changed;
+        }
+        if (!checkActive) return check_chase_moves(chaseMoves, chaseCount, changed);
+        return changed;
+    };
+
+    auto prune_defender = [&](int side, uint64_t idx, uint16_t& w, int mode, uint16_t distMask) -> bool {
+        const int opp = SingleStream ? 0 : (side ^ 1);
+        const int oppColor = side ^ 1;
+        RetroLayout::Position p;
+        layout.decode<false>(idx, p);
+        const Board& b = p.board;
+
+        if (w & 0x0080u) {
+            bool keep = false;
+            layout.for_each_pseudo_pos(p, side, [&](uint8_t grp, uint8_t slot, int, int to, uint8_t cap, uint8_t) {
+                if (keep || cap) return;
+                const uint64_t c = get_child_slot(idx, p, grp, slot, to);
+                if (c >= count) return;
+                const uint16_t cw = dtc[opp][c];
+                if (cw != 0xFFFFu && bm_get(unresolved[opp].data(), c) && (cw & 0x0040u))
+                    keep = true;
+            });
+            if (keep) return false;
+            w &= ~0x0080u;
+            return true;
+        }
+
+        const uint16_t* dtcDest = dtc[SingleStream ? 0 : side].data();
+        const uint8_t* unDest = unresolved[SingleStream ? 0 : side].data();
+        const int destSide = SingleStream ? 0 : side;
+
+        if ((w & 0x0300u) == 0x0300u) {
+            bool hasNonEscOrDraw = (w & 0x4000u) != 0;
+            struct Cand { uint32_t move; uint64_t child; ChaseTargets esc; };
+            Cand cands[256];
+            int nCand = 0;
+            bool earlyKeep = false;
+            layout.for_each_pseudo_pos(p, side, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t) {
+                if (earlyKeep || cap) return;
+                const uint32_t m = make_move(from, to);
+                const uint64_t c = get_child_slot(idx, p, grp, slot, to);
+                if (c >= count) return;
+                const uint16_t cw = dtc[opp][c];
+                if (cw == 0xFFFFu) return;
+                const bool unres = bm_get(unresolved[opp].data(), c);
+                if (unres && (cw & 0x0100u)) {
+                    const ChaseTargets esc = escaped_chase_targets(b, m);
+                    if (esc) {
+                        if (mode == 0) { earlyKeep = true; return; }
+                        if (nCand < 256) cands[nCand++] = {m, c, esc};
+                    }
+                }
+                if (!hasNonEscOrDraw && (!unres || !(cw & 0x0200u)) && is_not_known_win(opp, c, distMask))
+                    hasNonEscOrDraw = true;
+            });
+            if (earlyKeep) return false;
+            if (nCand > 0) {
+                const bool checkDC = (!hasNonEscOrDraw || mode > 1);
+                for (int ci = 0; ci < nCand; ++ci) {
+                    const auto& cd = cands[ci];
+                    const bool isCounter = checkDC && bm_get(unresolved[opp].data(), cd.child) &&
+                        (dtc[opp][cd.child] & 0x0200u) && (bool)new_chase_targets(b, cd.move);
+                    RetroLayout::Position p1;
+                    uint64_t idx1 = 0;
+                    bool mir1 = false;
+                    if (!layout.make_quiet_pos(idx, p, cd.move, p1, idx1, mir1)) continue;
+                    const ChaseTargets escOrient = mir1 ? cd.esc.mirrored() : cd.esc;
+                    bool hasDCReply = false, allNonLosingEsc = true, hasNonEvadeChasing = false, stopScan = false;
+                    uint32_t escReplies[256]; int nEsc = 0;
+                    uint32_t dcReplies[256];  int nDC = 0;
+                    layout.for_each_pseudo_pos(p1, oppColor, [&](uint8_t g2, uint8_t sl2, int from2, int to2, uint8_t cap2, uint8_t) {
+                        if (stopScan || cap2) return;
+                        const uint64_t c2 = layout.quiet_child_slot(idx1, p1, g2, sl2, to2);
+                        if (c2 >= count) return;
+                        const uint16_t cw2 = dtcDest[c2];
+                        if (cw2 == 0xFFFFu) return;
+                        const uint32_t rm = make_move(from2, to2);
+                        const bool unres2 = bm_get(unDest, c2);
+                        if (is_not_known_win(destSide, c2, distMask)) {
+                            if (!unres2 || !(cw2 & 0x0200u)) {
+                                allNonLosingEsc = false;
+                                if (!isCounter) { stopScan = true; return; }
+                                if (mode == 2 && !hasNonEvadeChasing && unres2 &&
+                                    (cw2 & 0x0100u) && !(cw2 & 0x0080u) && escaped_chase_targets(p1.board, rm)) {
+                                    hasNonEvadeChasing = true;
+                                }
+                            } else if (nEsc < 256) {
+                                escReplies[nEsc++] = rm;
+                            }
+                        }
+                        if (isCounter && unres2 && (cw2 & 0x0300u) == 0x0300u && escaped_chase_targets(p1.board, rm)) {
+                            hasDCReply = true;
+                            if (nDC < 256) dcReplies[nDC++] = rm;
+                        }
+                    });
+                    if (hasDCReply && (!hasNonEvadeChasing || mode < 2)) {
+                        for (int d = 0; d < nDC; ++d)
+                            if (escOrient.overlaps(new_chase_targets(p1.board, dcReplies[d]))) return false;
+                    }
+                    if (allNonLosingEsc && nEsc > 0) {
+                        ChaseTargets common = escOrient;
+                        for (int e = 0; e < nEsc && common; ++e)
+                            common.intersect(new_chase_targets(p1.board, escReplies[e]));
+                        if (common) return false;
+                    }
+                }
+            }
+            w &= ~0x0200u;
+            return true;
+        }
+
+        bool keepDef = false;
+        layout.for_each_pseudo_pos(p, side, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t) {
+            if (keepDef || cap) return;
+            const uint64_t c = get_child_slot(idx, p, grp, slot, to);
+            if (c >= count) return;
+            const uint16_t cw = dtc[opp][c];
+            if (cw == 0xFFFFu || !bm_get(unresolved[opp].data(), c) || !(cw & 0x0100u)) return;
+            const uint32_t m = make_move(from, to);
+            const ChaseTargets esc = escaped_chase_targets(b, m);
+            if (!esc) return;
+            if (mode == 0) { keepDef = true; return; }
+            RetroLayout::Position p1;
+            uint64_t idx1 = 0;
+            bool mir1 = false;
+            if (!layout.make_quiet_pos(idx, p, m, p1, idx1, mir1)) return;
+            bool ok = true;
+            int nEsc = 0;
+            ChaseTargets common = mir1 ? esc.mirrored() : esc;
+            layout.for_each_pseudo_pos(p1, oppColor, [&](uint8_t g2, uint8_t sl2, int from2, int to2, uint8_t cap2, uint8_t) {
+                if (!ok || cap2) return;
+                const uint64_t c2 = layout.quiet_child_slot(idx1, p1, g2, sl2, to2);
+                if (c2 >= count) return;
+                const uint16_t cw2 = dtcDest[c2];
+                if (cw2 == 0xFFFFu) return;
+                if (is_not_known_win(destSide, c2, distMask)) {
+                    if (!bm_get(unDest, c2) || !(cw2 & 0x0200u)) { ok = false; return; }
+                    common.intersect(new_chase_targets(p1.board, make_move(from2, to2)));
+                    ++nEsc;
+                }
+            });
+            if (ok && nEsc > 0 && common) keepDef = true;
+        });
+        if (keepDef) return false;
+        w &= ~0x0200u;
+        return true;
+    };
+
+    bool done[kStreams] = {};
+    std::vector<Index> activeList[kStreams];
+    bool activeSparse[kStreams] = {};
+    LargeBuf<uint8_t> winKnown;
+    winKnown.allocate(bmBytes, true);
+    LargeBuf<std::atomic<uint8_t>> seenBm;
+    seenBm.allocate(bmBytes, true);
+
+    const uint64_t adjSparseCap = std::min<uint64_t>(
+        std::max<uint64_t>(4096, count / 128ull),
+        sizeof(Index) == 8 ? (8ull << 20) : (16ull << 20));
+    const uint64_t adjFrontCap = std::min<uint64_t>(
+        std::max<uint64_t>(4096, count / 256ull),
+        sizeof(Index) == 8 ? (16ull << 20) : (32ull << 20));
+    const uint64_t adjCandPerThreadCap = std::max<uint64_t>(
+        2048, adjFrontCap / (uint64_t)std::max(1, threads));
+
+    auto build_active_sparse = [&](int s, uint64_t expectedCnt) {
+        activeList[s].clear();
+        activeList[s].reserve((size_t)expectedCnt);
+        std::vector<std::vector<Index>> loc(threads);
+        std::atomic<uint64_t> next{0};
+        const uint8_t* unS = unresolved[s].data();
+        const uint16_t* dtcS = dtc[s].data();
+        parallel_workers(threads, [&](int tid) {
+            auto& out = loc[tid];
+            constexpr uint64_t batch = 8192;
+            for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                const uint64_t stop = std::min(count, start + batch);
+                for (uint64_t i = start; i < stop; ++i) {
+                    if (bm_get(unS, i) && (dtcS[i] & 0x03C0u)) out.push_back((Index)i);
+                }
+            }
+        });
+        for (int t = 0; t < threads; ++t)
+            activeList[s].insert(activeList[s].end(), loc[t].begin(), loc[t].end());
+        std::sort(activeList[s].begin(), activeList[s].end());
+        activeSparse[s] = true;
+    };
+
+    double adjPruneMs = 0.0, adjPropMs = 0.0;
+    loop = 1;
+    for (;;) {
+        const auto tLoopPruneStart = AdjClock::now();
+        const uint16_t distMask = expand127 ? 0x1FFu : 0x3FFu;
+
+        for (int s = 0; s < kStreams; ++s) {
+            std::vector<Index>().swap(activeList[s]);
+            activeSparse[s] = false;
+            std::atomic<uint64_t> activeCnt{0};
+            const uint8_t* unS = unresolved[s].data();
+            uint16_t* dtcS = dtc[s].data();
+            fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                uint64_t locCnt = 0;
+                for (uint64_t i = lo; i < hi; ++i) {
+                    if (!bm_get(unS, i)) continue;
+                    const uint16_t u = dtcS[i];
+                    if ((u & 0x3C00u) == 0) continue;
+                    uint16_t v = u & 0xFC3Fu;
+                    if (u & 0x0800u) v |= 0x0080u;
+                    if (u & 0x0400u) v |= 0x0200u;
+                    if (u & 0x2000u) v |= 0x0040u;
+                    if (u & 0x1000u) v |= 0x0100u;
+                    if (v & 0x4000u) {
+                        if ((v & 0x00C0u) == 0x0040u) v &= ~0x0040u;
+                        if ((v & 0x0300u) == 0x0100u) v &= ~0x0100u;
+                    }
+                    if (v != u) dtcS[i] = v;
+                    if (v & 0x03C0u) ++locCnt;
+                }
+                if (locCnt) activeCnt.fetch_add(locCnt, std::memory_order_relaxed);
+            });
+            const uint64_t cnt = activeCnt.load(std::memory_order_relaxed);
+            if (cnt <= adjSparseCap) build_active_sparse(s, cnt);
+        }
+
+        auto run_prune = [&](int step, int mode) -> bool {
+            bool anyChanged = false;
+            for (int side = 0; side < kStreams; ++side) {
+                if (!activeSparse[side]) {
+                    const uint8_t* unS = unresolved[side].data();
+                    uint16_t* dtcS = dtc[side].data();
+                    if (mode == 3) {
+                        // Mode 3 reads/writes own slot only -> direct in-place parallel scan (0 extra bytes!).
+                        std::atomic<bool> chgAtom{false};
+                        fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                            bool lc = false;
+                            for (uint64_t i = lo; i < hi; ++i) {
+                                if (!bm_get(unS, i)) continue;
+                                const uint16_t w = dtcS[i];
+                                uint16_t nw = w;
+                                if ((nw & 0x00C0u) == 0x00C0u) nw &= ~0x00C0u;
+                                if ((nw & 0x0300u) == 0x0300u) nw &= ~0x0300u;
+                                if (nw != w) { dtcS[i] = nw; lc = true; }
+                            }
+                            if (lc) chgAtom.store(true, std::memory_order_relaxed);
+                        });
+                        if (chgAtom.load(std::memory_order_relaxed)) anyChanged = true;
+                        continue;
+                    }
+                    // Dense synchronous Jacobi pass reusing winKnown + seenBm (2 bits/slot, zero Update vectors!).
+                    const bool att = (step & 1) != 0;
+                    const uint16_t mask = att ? 0x0140u : 0x0280u;
+                    const uint16_t bit0 = att ? 0x0040u : 0x0080u;
+                    const uint16_t bit1 = att ? 0x0100u : 0x0200u;
+                    std::memset(winKnown.data(), 0, bmBytes);
+                    // Zero seenBm (already all-zero outside propagation, ensure clean).
+                    std::memset(seenBm.data(), 0, bmBytes);
+                    uint8_t* clr0 = winKnown.data();
+                    uint8_t* clr1 = reinterpret_cast<uint8_t*>(seenBm.data());
+                    std::atomic<bool> chgAtom{false};
+                    std::atomic<uint64_t> survAtom{0};
+                    fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                        bool lc = false;
+                        uint64_t ls = 0;
+                        for (uint64_t i = lo; i < hi; ++i) {
+                            if (!bm_get(unS, i)) continue;
+                            const uint16_t w = dtcS[i];
+                            if ((w & 0x03C0u) == 0) continue;
+                            uint16_t nw = w;
+                            if (w & mask) {
+                                const bool ch = att
+                                    ? prune_attacker(side, (Index)i, nw, mode, distMask)
+                                    : prune_defender(side, (Index)i, nw, mode, distMask);
+                                if (ch) {
+                                    const uint16_t diff = (uint16_t)(w ^ nw);
+                                    if (diff & bit0) bm_set(clr0, i);
+                                    if (diff & bit1) bm_set(clr1, i);
+                                    lc = true;
+                                }
+                            }
+                            if (nw & 0x03C0u) ++ls;
+                        }
+                        if (lc) chgAtom.store(true, std::memory_order_relaxed);
+                        if (ls) survAtom.fetch_add(ls, std::memory_order_relaxed);
+                    });
+                    if (chgAtom.load(std::memory_order_relaxed)) {
+                        anyChanged = true;
+                        fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                            for (uint64_t i = lo; i < hi; ++i) {
+                                uint16_t clr = 0;
+                                if (bm_get(clr0, i)) clr |= bit0;
+                                if (bm_get(clr1, i)) clr |= bit1;
+                                if (clr) dtcS[i] &= (uint16_t)~clr;
+                            }
+                        });
+                    }
+                    std::memset(seenBm.data(), 0, bmBytes);
+                    const uint64_t surv = survAtom.load(std::memory_order_relaxed);
+                    if (surv <= adjSparseCap) build_active_sparse(side, surv);
+                    continue;
+                }
+
+                auto& act = activeList[side];
+                if (act.empty()) continue;
+                struct Update { Index idx; uint16_t word; };
+                std::vector<std::vector<Update>> updates(threads);
+                std::atomic<size_t> next{0};
+                const size_t n = act.size();
+                parallel_workers(threads, [&](int tid) {
+                    auto& up = updates[tid];
+                    constexpr size_t batch = 256;
+                    for (size_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < n;) {
+                        const size_t stop = std::min(n, start + batch);
+                        for (size_t k = start; k < stop; ++k) {
+                            const Index i = act[k];
+                            if (!bm_get(unresolved[side].data(), i)) continue;
+                            uint16_t w = dtc[side][i];
+                            if (mode == 3) {
+                                uint16_t nw = w;
+                                if ((nw & 0x00C0u) == 0x00C0u) nw &= ~0x00C0u;
+                                if ((nw & 0x0300u) == 0x0300u) nw &= ~0x0300u;
+                                if (nw != w) up.push_back({i, nw});
+                            } else {
+                                const uint16_t mask = (step & 1) ? 0x0140u : 0x0280u;
+                                if ((w & mask) == 0) continue;
+                                uint16_t nw = w;
+                                const bool ch = (step & 1)
+                                    ? prune_attacker(side, i, nw, mode, distMask)
+                                    : prune_defender(side, i, nw, mode, distMask);
+                                if (ch) up.push_back({i, nw});
+                            }
+                        }
+                    }
+                });
+                bool sideChanged = false;
+                for (int t = 0; t < threads; ++t) {
+                    for (const auto& u : updates[t]) {
+                        dtc[side][u.idx] = u.word;
+                        sideChanged = true;
+                    }
+                }
+                if (sideChanged) {
+                    anyChanged = true;
+                    if (mode != 3) {
+                        act.erase(std::remove_if(act.begin(), act.end(), [&](Index i) {
+                            return !bm_get(unresolved[side].data(), i) || (dtc[side][i] & 0x03C0u) == 0;
+                        }), act.end());
+                    }
+                }
+            }
+            return anyChanged;
+        };
+
+        {
+            int step = 1; bool ch = false;
+            do { do { ch = run_prune(step++, 0); } while (step < 3); } while (ch);
+        }
+        {
+            int step = 1;
+            do { while (run_prune(step++, 1)) {} } while (step < 3);
+        }
+        {
+            int step = 1;
+            do { while (run_prune(step++, 2)) {} } while (step < 3);
+        }
+        if (run_prune(0, 3)) {
+            int step = 1;
+            do { while (run_prune(step++, 1)) {} } while (step < 3);
+        }
+        const auto tLoopPropStart = AdjClock::now();
+        adjPruneMs += std::chrono::duration<double, std::milli>(tLoopPropStart - tLoopPruneStart).count();
+
+        for (int winner = 0; winner < kStreams; ++winner) {
+            if (done[winner]) continue;
+            const int loser = SingleStream ? 0 : (winner ^ 1);
+            std::vector<Index> frontierLoss;
+            bool frontierLossDense = false;
+            const uint16_t seedLossWord = encode_dtc_word(loop, 1, expand127);
+
+            auto is_pure_viol = [&](uint16_t u) -> bool {
+                if (u & 0x4000u) return false;
+                if (u & 0x00C0u) return (u & 0x00C0u) == 0x0040u;
+                if (u & 0x0300u) return (u & 0x0300u) == 0x0100u;
+                return false;
+            };
+
+            if (activeSparse[loser]) {
+                for (Index i : activeList[loser]) {
+                    if (!bm_get(unresolved[loser].data(), i)) continue;
+                    if (is_pure_viol(dtc[loser][i])) {
+                        dtc[loser][i] = seedLossWord;
+                        bm_clear(unresolved[loser].data(), i);
+                        if (!frontierLossDense) {
+                            frontierLoss.push_back(i);
+                            if (frontierLoss.size() > adjFrontCap) {
+                                frontierLossDense = true;
+                                std::vector<Index>().swap(frontierLoss);
+                            }
+                        }
+                    }
+                }
+            } else {
+                std::atomic<uint64_t> harvCnt{0};
+                uint16_t* dl = dtc[loser].data();
+                uint8_t* ul = unresolved[loser].data();
+                fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                    uint64_t lc = 0;
+                    for (uint64_t i = lo; i < hi; ++i) {
+                        if (!bm_get(ul, i)) continue;
+                        if (is_pure_viol(dl[i])) {
+                            dl[i] = seedLossWord;
+                            bm_clear(ul, i);
+                            ++lc;
+                        }
+                    }
+                    if (lc) harvCnt.fetch_add(lc, std::memory_order_relaxed);
+                });
+                const uint64_t hc = harvCnt.load(std::memory_order_relaxed);
+                if (hc == 0) { done[winner] = true; continue; }
+                if (hc > adjFrontCap) {
+                    frontierLossDense = true;
+                } else {
+                    frontierLoss.reserve((size_t)hc);
+                    std::vector<std::vector<Index>> locs(threads);
+                    std::atomic<uint64_t> next{0};
+                    parallel_workers(threads, [&](int tid) {
+                        auto& out = locs[tid];
+                        for (uint64_t start; (start = next.fetch_add(8192, std::memory_order_relaxed)) < count;) {
+                            const uint64_t stop = std::min(count, start + 8192);
+                            for (uint64_t i = start; i < stop; ++i) {
+                                if (!bm_get(ul, i) && dl[i] == seedLossWord) out.push_back((Index)i);
+                            }
+                        }
+                    });
+                    for (int t = 0; t < threads; ++t)
+                        frontierLoss.insert(frontierLoss.end(), locs[t].begin(), locs[t].end());
+                }
+            }
+            if (!frontierLossDense && frontierLoss.empty()) { done[winner] = true; continue; }
+
+            std::memset(winKnown.data(), 0, bmBytes);
+            fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                for (uint64_t i = lo; i < hi; ++i) {
+                    if (bm_get(unresolved[winner].data(), i)) continue;
+                    const uint16_t w = dtc[winner][i];
+                    if (w != 0xFFFFu && (w & distMask) != 0 && (w & 1u) == 0)
+                        bm_set(winKnown.data(), i);
+                }
+            });
+
+            uint32_t maxCov = 1;
+            std::vector<Index> frontierWin;
+            bool frontierWinDense = false;
+            uint16_t curLossWord = seedLossWord;
+            uint16_t curWinWord = 0;
+
+            for (uint32_t d = 1; ; ++d) {
+                if (d & 1u) {
+                    if (!frontierLossDense && frontierLoss.empty()) break;
+                    std::vector<std::vector<Index>> localCand(threads);
+                    std::atomic<bool> candOverflow{false};
+                    auto emit_from_loss = [&](int tid, Index idx) {
+                        auto emit = [&](Index pred) {
+                            if (bm_get(unresolved[winner].data(), pred) &&
+                                bm_atomic_set(seenBm.data(), pred)) {
+                                if (!candOverflow.load(std::memory_order_relaxed)) {
+                                    auto& out = localCand[tid];
+                                    out.push_back(pred);
+                                    if (out.size() > adjCandPerThreadCap) {
+                                        candOverflow.store(true, std::memory_order_relaxed);
+                                        std::vector<Index>().swap(out);
+                                    }
+                                }
+                            }
+                        };
+                        if (SingleStream) layout.predecessors_sym(idx, emit);
+                        else layout.predecessors(idx, winner, emit);
+                    };
+
+                    if (frontierLossDense) {
+                        std::vector<Index>().swap(frontierLoss);
+                        const uint16_t* dl = dtc[loser].data();
+                        const uint8_t* ul = unresolved[loser].data();
+                        std::atomic<uint64_t> next{0};
+                        parallel_workers(threads, [&](int tid) {
+                            for (uint64_t start; (start = next.fetch_add(4096, std::memory_order_relaxed)) < count;) {
+                                const uint64_t stop = std::min(count, start + 4096);
+                                for (uint64_t i = start; i < stop; ++i) {
+                                    if (!bm_get(ul, i) && dl[i] == curLossWord) emit_from_loss(tid, (Index)i);
+                                }
+                            }
+                        });
+                    } else {
+                        std::atomic<size_t> next{0};
+                        const size_t n = frontierLoss.size();
+                        parallel_workers(threads, [&](int tid) {
+                            for (size_t start; (start = next.fetch_add(256, std::memory_order_relaxed)) < n;) {
+                                const size_t stop = std::min(n, start + 256);
+                                for (size_t k = start; k < stop; ++k) emit_from_loss(tid, frontierLoss[k]);
+                            }
+                        });
+                        std::vector<Index>().swap(frontierLoss);
+                    }
+
+                    const uint16_t winWord = encode_dtc_word(loop, d + 1, expand127);
+                    curWinWord = winWord;
+                    frontierWin.clear();
+                    frontierWinDense = false;
+
+                    if (!candOverflow.load(std::memory_order_relaxed)) {
+                        size_t tot = 0;
+                        for (int t = 0; t < threads; ++t) tot += localCand[t].size();
+                        if (tot == 0) break;
+                        frontierWin.reserve(tot);
+                        for (int t = 0; t < threads; ++t) {
+                            for (Index p : localCand[t]) {
+                                seenBm[p >> 3].store(0, std::memory_order_relaxed);
+                                dtc[winner][p] = winWord;
+                                bm_clear(unresolved[winner].data(), p);
+                                bm_set(winKnown.data(), p);
+                                frontierWin.push_back(p);
+                            }
+                        }
+                    } else {
+                        localCand.clear();
+                        frontierWinDense = true;
+                        std::atomic<bool> anyW{false};
+                        std::atomic<uint8_t>* sb = seenBm.data();
+                        uint16_t* dw = dtc[winner].data();
+                        uint8_t* uw = unresolved[winner].data();
+                        uint8_t* wk = winKnown.data();
+                        fast_parallel_for(0, bmBytes, 512, threads, [&](uint64_t bLo, uint64_t bHi) {
+                            bool lw = false;
+                            for (uint64_t b = bLo; b < bHi; ++b) {
+                                uint8_t m = sb[b].load(std::memory_order_relaxed);
+                                if (!m) continue;
+                                sb[b].store(0, std::memory_order_relaxed);
+                                lw = true;
+                                const uint64_t base = b << 3;
+                                while (m) {
+                                    const unsigned bit = ctz64(m);
+                                    m &= (uint8_t)(m - 1);
+                                    const uint64_t p = base + bit;
+                                    if (p >= count) break;
+                                    dw[p] = winWord;
+                                    bm_clear(uw, p);
+                                    bm_set(wk, p);
+                                }
+                            }
+                            if (lw) anyW.store(true, std::memory_order_relaxed);
+                        });
+                        if (!anyW.load(std::memory_order_relaxed)) break;
+                    }
+                    if (d + 1 > maxCov) maxCov = d + 1;
+                } else {
+                    if (!frontierWinDense && frontierWin.empty()) break;
+                    std::vector<std::vector<Index>> localCand(threads);
+                    std::atomic<bool> candOverflow{false};
+                    auto emit_from_win = [&](int tid, Index idx) {
+                        auto emit = [&](Index pred) {
+                            if (bm_get(unresolved[loser].data(), pred) &&
+                                !(dtc[loser][pred] & 0x4000u) &&
+                                bm_atomic_set(seenBm.data(), pred)) {
+                                if (!candOverflow.load(std::memory_order_relaxed)) {
+                                    auto& out = localCand[tid];
+                                    out.push_back(pred);
+                                    if (out.size() > adjCandPerThreadCap) {
+                                        candOverflow.store(true, std::memory_order_relaxed);
+                                        std::vector<Index>().swap(out);
+                                    }
+                                }
+                            }
+                        };
+                        if (SingleStream) layout.predecessors_sym(idx, emit);
+                        else layout.predecessors(idx, loser, emit);
+                    };
+
+                    if (frontierWinDense) {
+                        std::vector<Index>().swap(frontierWin);
+                        const uint16_t* dw = dtc[winner].data();
+                        const uint8_t* uw = unresolved[winner].data();
+                        std::atomic<uint64_t> next{0};
+                        parallel_workers(threads, [&](int tid) {
+                            for (uint64_t start; (start = next.fetch_add(4096, std::memory_order_relaxed)) < count;) {
+                                const uint64_t stop = std::min(count, start + 4096);
+                                for (uint64_t i = start; i < stop; ++i) {
+                                    if (!bm_get(uw, i) && dw[i] == curWinWord) emit_from_win(tid, (Index)i);
+                                }
+                            }
+                        });
+                    } else {
+                        std::atomic<size_t> next{0};
+                        const size_t n = frontierWin.size();
+                        parallel_workers(threads, [&](int tid) {
+                            for (size_t start; (start = next.fetch_add(256, std::memory_order_relaxed)) < n;) {
+                                const size_t stop = std::min(n, start + 256);
+                                for (size_t k = start; k < stop; ++k) emit_from_win(tid, frontierWin[k]);
+                            }
+                        });
+                        std::vector<Index>().swap(frontierWin);
+                    }
+
+                    auto check_all_lose = [&](Index idx) -> bool {
+                        RetroLayout::Position p;
+                        layout.decode<false>(idx, p);
+                        bool ok = true;
+                        layout.for_each_pseudo_pos(p, loser, [&](uint8_t grp, uint8_t slot, int, int to, uint8_t cap, uint8_t) {
+                            if (!ok || cap) return;
+                            const uint64_t c = get_child_slot(idx, p, grp, slot, to);
+                            if (c >= count || dtc[winner][c] == 0xFFFFu) return;
+                            if (!bm_get(winKnown.data(), c)) ok = false;
+                        });
+                        return ok;
+                    };
+
+                    const uint16_t lossWord = encode_dtc_word(loop, d + 1, expand127);
+                    curLossWord = lossWord;
+                    frontierLoss.clear();
+                    frontierLossDense = false;
+
+                    if (!candOverflow.load(std::memory_order_relaxed)) {
+                        size_t tot = 0;
+                        for (int t = 0; t < threads; ++t) {
+                            tot += localCand[t].size();
+                            for (Index p : localCand[t]) seenBm[p >> 3].store(0, std::memory_order_relaxed);
+                        }
+                        if (tot == 0) break;
+                        struct Slice { const Index* ptr; size_t len; };
+                        std::vector<Slice> slices;
+                        for (int t = 0; t < threads; ++t) {
+                            const auto& lc = localCand[t];
+                            for (size_t off = 0; off < lc.size(); off += 256)
+                                slices.push_back({lc.data() + off, std::min<size_t>(256, lc.size() - off)});
+                        }
+                        std::vector<std::vector<Index>> localSettled(threads);
+                        std::atomic<size_t> nextSlice{0};
+                        parallel_workers(threads, [&](int tid) {
+                            auto& out = localSettled[tid];
+                            for (size_t si; (si = nextSlice.fetch_add(1, std::memory_order_relaxed)) < slices.size();) {
+                                const auto& sl = slices[si];
+                                for (size_t k = 0; k < sl.len; ++k) {
+                                    if (check_all_lose(sl.ptr[k])) out.push_back(sl.ptr[k]);
+                                }
+                            }
+                        });
+                        for (int t = 0; t < threads; ++t) {
+                            for (Index p : localSettled[t]) {
+                                dtc[loser][p] = lossWord;
+                                bm_clear(unresolved[loser].data(), p);
+                                if (!frontierLossDense) {
+                                    frontierLoss.push_back(p);
+                                    if (frontierLoss.size() > adjFrontCap) {
+                                        frontierLossDense = true;
+                                        std::vector<Index>().swap(frontierLoss);
+                                    }
+                                }
+                            }
+                        }
+                        if (!frontierLossDense && frontierLoss.empty()) break;
+                    } else {
+                        localCand.clear();
+                        frontierLossDense = true;
+                        std::atomic<bool> anyL{false};
+                        std::atomic<uint8_t>* sb = seenBm.data();
+                        uint16_t* dl = dtc[loser].data();
+                        uint8_t* ul = unresolved[loser].data();
+                        fast_parallel_for(0, bmBytes, 512, threads, [&](uint64_t bLo, uint64_t bHi) {
+                            bool ll = false;
+                            for (uint64_t b = bLo; b < bHi; ++b) {
+                                uint8_t m = sb[b].load(std::memory_order_relaxed);
+                                if (!m) continue;
+                                sb[b].store(0, std::memory_order_relaxed);
+                                const uint64_t base = b << 3;
+                                while (m) {
+                                    const unsigned bit = ctz64(m);
+                                    m &= (uint8_t)(m - 1);
+                                    const uint64_t p = base + bit;
+                                    if (p >= count) break;
+                                    if (!check_all_lose((Index)p)) continue;
+                                    // Safe even for SingleStream: lossWord != 0xFFFF and winKnown is read-only!
+                                    dl[p] = lossWord;
+                                    bm_clear(ul, p);
+                                    ll = true;
+                                }
+                            }
+                            if (ll) anyL.store(true, std::memory_order_relaxed);
+                        });
+                        if (!anyL.load(std::memory_order_relaxed)) break;
+                    }
+                    if (d + 1 > maxCov) maxCov = d + 1;
+                }
+            }
+            if (!expand127 && maxCov > maxDirectDtc) maxDirectDtc = maxCov;
+        }
+
+        adjPropMs += std::chrono::duration<double, std::milli>(AdjClock::now() - tLoopPropStart).count();
+        bool allDone = true;
+        for (int s = 0; s < kStreams; ++s) if (!done[s]) allDone = false;
+        if (allDone) break;
+        ++loop;
+        if (loop > 0x3f && !expand127 && maxDirectDtc < 0x1fe) expand127 = true;
+    }
+
+    if (prof_enabled()) {
+        const double initMs = std::chrono::duration<double, std::milli>(tAdjInitEnd - tAdjInitStart).count();
+        std::fprintf(stderr, "[prof] dtc-adj-split init=%.1f prune=%.1f prop=%.1f ms (loops=%d)\n",
+                     initMs, adjPruneMs, adjPropMs, loop);
+    }
+
+    const uint16_t finalMask = expand127 ? 0x1FFu : 0x3FFu;
+    fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+        for (int s = 0; s < kStreams; ++s)
+            for (uint64_t i = lo; i < hi; ++i)
+                if (dtc[s][i] == 0xFFFFu || bm_get(unresolved[s].data(), i) || (dtc[s][i] & finalMask) == 0)
+                    dtc[s][i] = 0;
+    });
+    dtcLoopOut = (uint8_t)loop;
+    dtcExpand127Out = expand127;
+}
+
+// ---------------------------------------------------------------------------
+// Native 18.2 DTM seeding from 2-bit WDL (frees DTC before DTM starts!)
+// Supports both 2-stream & SingleStream, with parallelized Stage 2/3/4/5.
+// ---------------------------------------------------------------------------
+template<class Index, bool SingleStream, class ValidFn, class WdlFn, class Capture>
+bool seed_repetition_dtm_generic(const RetroLayout& layout,
+                                 ValidFn&& is_valid,
+                                 WdlFn&& wdl_class,
+                                 LargeBuf<uint16_t> (&dtm)[2],
+                                 bool thinkDoubleChase, Capture&& capture, int threads) {
+    constexpr int kStreams = SingleStream ? 1 : 2;
+    const uint64_t count = layout.count;
+    const size_t bmBytes = (size_t)((count + 7) / 8);
+
+    using StageClock = std::chrono::steady_clock;
+    const auto tS1Start = StageClock::now();
+
+    auto get_child = [&](uint64_t idx, const RetroLayout::Position& p, uint32_t move) -> uint64_t {
+        if (SingleStream) return layout.quiet_child_sym(p, move);
+        return layout.quiet_child(idx, p, move);
+    };
+    auto get_child_slot = [&](uint64_t idx, const RetroLayout::Position& p,
+                              uint8_t grp, uint8_t slot, int to) -> uint64_t {
+        if (SingleStream) return layout.quiet_child_sym_slot(p, grp, slot, to);
+        return layout.quiet_child_slot(idx, p, grp, slot, to);
+    };
+    auto get_child_dual = [&](uint64_t idx, const RetroLayout::Position& p, uint32_t move, uint64_t out[2]) -> int {
+        if (SingleStream) return layout.quiet_child_sym_dual(p, move, out);
+        return layout.quiet_child_dual(idx, p, move, out);
+    };
+    auto get_child_dual_slot = [&](uint64_t idx, const RetroLayout::Position& p,
+                                   uint8_t grp, uint8_t slot, int to, uint64_t out[2]) -> int {
+        if (SingleStream) return layout.quiet_child_sym_dual_slot(p, grp, slot, to, out);
+        return layout.quiet_child_dual_slot(idx, p, grp, slot, to, out);
+    };
+
+    const bool canOdometer = (layout.activeCount >= 2 && layout.group[layout.activeGroups[0]].stride == 1);
+
+    LargeBuf<uint8_t> unsettled[kStreams];
+    for (int s = 0; s < kStreams; ++s) unsettled[s].allocate(bmBytes, true);
+
+    // Stage 1: init_capture_and_mate (odometer incremental decode + for_each_legal_move!)
+    std::atomic<uint32_t> phaseAtom[2];
+    phaseAtom[0].store(2, std::memory_order_relaxed);
+    phaseAtom[1].store(2, std::memory_order_relaxed);
+
+    auto eval_stage1_stream = [&](int s, uint64_t i, uint8_t cls, const RetroLayout::Position& p,
+                                  uint32_t localPhase[2]) {
+        bool anyLegal = false;
+        bool hasQuiet = false;
+        uint16_t best = (cls == 1) ? 0u : 0x7F8u;
+        layout.for_each_legal_move(
+            p, s,
+            [&](uint8_t cap, int from, int to) {
+                anyLegal = true;
+                const uint16_t code = capture(cap, s ^ 1, p, from, to);
+                if (code == 0 || code == 0xFFFFu) return;
+                const uint16_t c = code & 0x0FFFu;
+                if (!c) return;
+                const uint16_t d = c & 0x07FFu;
+                if (cls == 2) {
+                    if (!(c & 0x0800u)) {
+                        const uint16_t edge = (uint16_t)(d + (d & 1u));
+                        if (edge < best) best = edge;
+                    }
+                } else {
+                    if (c & 0x0800u) {
+                        const uint16_t edge = (uint16_t)(d + ((d & 1u) ^ 1u));
+                        if (edge > best) best = edge;
+                    }
+                }
+            },
+            [&](uint8_t, uint8_t, int, int) {
+                anyLegal = true;
+                hasQuiet = true;
+            });
+        if (cls == 1 && !anyLegal) { dtm[s][i] = 1; return; }
+        uint16_t word = 0;
+        if (cls == 2) {
+            if (best != 0x7F8u) word = best | 0x0800u;
+            bm_set(unsettled[s].data(), i);
+        } else {
+            if (best == 0) bm_set(unsettled[s].data(), i);
+            else if (!hasQuiet) word = best;
+            else { word = best | 0x0800u; bm_set(unsettled[s].data(), i); }
+        }
+        dtm[s][i] = word;
+        const uint32_t dist = word & 0x07FFu;
+        const int wSide = SingleStream ? 0 : ((cls == 2) ? s : (s ^ 1));
+        if (dist > localPhase[wSide]) localPhase[wSide] = dist;
+    };
+
+    fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+        uint32_t localPhase[2] = {2, 2};
+        if (canOdometer) {
+            const uint8_t g0 = layout.activeGroups[0];
+            const auto& gr0 = layout.group[g0];
+            const uint64_t r0Radix = gr0.radix;
+            const uint8_t n0 = gr0.pieceCount;
+            uint64_t curIdx = lo;
+            while (curIdx < hi) {
+                uint64_t r0Start = 0;
+                const uint64_t outerIdx = gr0.radixDiv.divmod(curIdx, r0Start);
+                const uint64_t runLen = std::min<uint64_t>(r0Radix - r0Start, hi - curIdx);
+                RetroLayout::Position p;
+                if (!layout.decode_outer<true>(outerIdx, p)) {
+                    for (uint64_t u = 0; u < runLen; ++u)
+                        for (int s = 0; s < kStreams; ++s) dtm[s][curIdx + u] = 0xFFFFu;
+                    curIdx += runLen;
+                    continue;
+                }
+                const Squares outerOcc = p.occupied;
+                const int8_t outerK0 = p.board.kingPos[0], outerK1 = p.board.kingPos[1];
+                const uint8_t outerAtk0 = p.attackCount[0], outerAtk1 = p.attackCount[1];
+                for (uint64_t u = 0; u < runLen; ++u, ++curIdx) {
+                    uint8_t clsArr[2] = {};
+                    unsigned needMask = 0;
+                    for (int s = 0; s < kStreams; ++s) {
+                        if (!is_valid(s, curIdx)) { dtm[s][curIdx] = 0xFFFFu; continue; }
+                        const uint8_t cls = wdl_class(s, curIdx);
+                        if (cls == 0) { dtm[s][curIdx] = 0; continue; }
+                        clsArr[s] = cls;
+                        needMask |= (1u << s);
+                    }
+                    if (!needMask) continue;
+                    const uint16_t r0 = (uint16_t)(r0Start + u);
+                    const uint8_t* sqs0 = gr0.sqs[r0].sq;
+                    p.rank[g0] = r0;
+                    for (uint8_t k = 0; k < n0; ++k) {
+                        const uint8_t sq = sqs0[k], code = gr0.pieceType[k];
+                        p.board.sq[sq] = code;
+                        p.occupied.toggle(sq);
+                        const uint8_t t = piece_type(code);
+                        const int sd = side_of(code);
+                        if (t == QK) p.board.kingPos[sd] = (int8_t)sq;
+                        else if (t <= QC || t == QP) p.attackers[sd][p.attackCount[sd]++] = sq;
+                    }
+                    for (int s = 0; s < kStreams; ++s) {
+                        if (needMask & (1u << s))
+                            eval_stage1_stream(s, curIdx, clsArr[s], p, localPhase);
+                    }
+                    for (uint8_t k = 0; k < n0; ++k) p.board.sq[sqs0[k]] = 0;
+                    p.occupied = outerOcc;
+                    p.board.kingPos[0] = outerK0; p.board.kingPos[1] = outerK1;
+                    p.attackCount[0] = outerAtk0; p.attackCount[1] = outerAtk1;
+                }
+            }
+        } else {
+            for (uint64_t i = lo; i < hi; ++i) {
+                RetroLayout::Position p;
+                bool decoded = false;
+                for (int s = 0; s < kStreams; ++s) {
+                    if (!is_valid(s, i)) { dtm[s][i] = 0xFFFFu; continue; }
+                    const uint8_t cls = wdl_class(s, i);
+                    if (cls == 0) { dtm[s][i] = 0; continue; }
+                    if (!decoded) { layout.decode<true>(i, p); decoded = true; }
+                    eval_stage1_stream(s, i, cls, p, localPhase);
+                }
+            }
+        }
+        for (int s = 0; s < kStreams; ++s) {
+            uint32_t prev = phaseAtom[s].load(std::memory_order_relaxed);
+            while (localPhase[s] > prev &&
+                   !phaseAtom[s].compare_exchange_weak(prev, localPhase[s], std::memory_order_relaxed)) {}
+        }
+    });
+    uint32_t phase[2] = {phaseAtom[0].load(), phaseAtom[1].load()};
+    const auto tS2Start = StageClock::now();
+
+    // Stage 2: Mode 5 (candidate marking - odometer decode + active-piece chase/check scan!)
+    for (int side = 0; side < kStreams; ++side) {
+        const int opp = SingleStream ? 0 : (side ^ 1);
+        std::atomic<uint64_t> next{0};
+        parallel_workers(threads, [&](int) {
+            constexpr uint64_t batch = 4096;
+            const uint8_t* unSide = unsettled[side].data();
+            const uint8_t* unOpp = unsettled[opp].data();
+            uint16_t* dtmSide = dtm[side].data();
+            uint16_t* dtmOpp = dtm[opp].data();
+            auto eval_stage2 = [&](uint64_t i, uint8_t cls, const RetroLayout::Position& p) {
+                const Board& b = p.board;
+                if (!layout.in_check(p, p.occupied, side, b.kingPos[side])) {
+                    uint32_t oppChase[64];
+                    int nOppChase = 0;
+                    layout.for_each_pseudo_pos(p, side ^ 1, [&](uint8_t, uint8_t, int from, int to, uint8_t cap, uint8_t) {
+                        if (cap && has_chase_capture_on(b, from, to) && nOppChase < 64)
+                            oppChase[nOppChase++] = make_move(from, to);
+                    });
+                    if (nOppChase == 0) return;
+                    uint32_t legalQuiet[256];
+                    int nQuiet = 0;
+                    layout.for_each_legal_move(
+                        p, side,
+                        [](uint8_t, int, int) {},
+                        [&](uint8_t, uint8_t, int from, int to) {
+                            if (nQuiet < 256) legalQuiet[nQuiet++] = make_move(from, to);
+                        });
+                    if (nQuiet == 0) return;
+                    uint32_t moves[256];
+                    const int nm = gen_chase_escape_candidates_fast(b, oppChase, nOppChase, legalQuiet, nQuiet, moves, 256);
+                    const uint8_t oppCls = (cls == 2) ? 1u : 2u;
+                    bool markedSelf = false;
+                    for (int k = 0; k < nm; ++k) {
+                        uint64_t ch[2];
+                        const int nc = get_child_dual(i, p, moves[k], ch);
+                        for (int q = 0; q < nc; ++q) {
+                            if (bm_get(unOpp, ch[q]) && wdl_class(opp, ch[q]) == oppCls) {
+                                atomic_u16_or_relaxed(&dtmOpp[ch[q]], kDtmChasing);
+                                markedSelf = true;
+                            }
+                        }
+                    }
+                    if (markedSelf) atomic_u16_or_relaxed(&dtmSide[i], kDtmEscaping);
+                } else if (cls == 2) {
+                    bool markedSelf = false;
+                    layout.for_each_legal_move(
+                        p, side,
+                        [](uint8_t, int, int) {},
+                        [&](uint8_t grp, uint8_t slot, int, int to) {
+                            uint64_t ch[2];
+                            const int nc = get_child_dual_slot(i, p, grp, slot, to, ch);
+                            for (int q = 0; q < nc; ++q) {
+                                if (bm_get(unOpp, ch[q]) && wdl_class(opp, ch[q]) == 1u) {
+                                    atomic_u16_or_relaxed(&dtmOpp[ch[q]], kDtmChecking);
+                                    markedSelf = true;
+                                }
+                            }
+                        });
+                    if (markedSelf) atomic_u16_or_relaxed(&dtmSide[i], kDtmEvadingCheck);
+                }
+            };
+            for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                const uint64_t stop = std::min(count, start + batch);
+                if (canOdometer) {
+                    const uint8_t g0 = layout.activeGroups[0];
+                    const auto& gr0 = layout.group[g0];
+                    const uint64_t r0Radix = gr0.radix;
+                    const uint8_t n0 = gr0.pieceCount;
+                    uint64_t curIdx = start;
+                    while (curIdx < stop) {
+                        uint64_t r0Start = 0;
+                        const uint64_t outerIdx = gr0.radixDiv.divmod(curIdx, r0Start);
+                        const uint64_t runLen = std::min<uint64_t>(r0Radix - r0Start, stop - curIdx);
+                        // Fast pre-scan: skip outer decode completely if no candidate in this run!
+                        bool anyCand = false;
+                        for (uint64_t u = 0; u < runLen; ++u) {
+                            if (bm_get(unSide, curIdx + u)) {
+                                const uint8_t c = wdl_class(side, curIdx + u);
+                                if ((thinkDoubleChase ? (c == 1 || c == 2) : (c == 2))) { anyCand = true; break; }
+                            }
+                        }
+                        if (!anyCand) { curIdx += runLen; continue; }
+                        RetroLayout::Position p;
+                        if (!layout.decode_outer<true>(outerIdx, p)) { curIdx += runLen; continue; }
+                        const Squares outerOcc = p.occupied;
+                        const int8_t outerK0 = p.board.kingPos[0], outerK1 = p.board.kingPos[1];
+                        const uint8_t outerAtk0 = p.attackCount[0], outerAtk1 = p.attackCount[1];
+                        for (uint64_t u = 0; u < runLen; ++u, ++curIdx) {
+                            if (!bm_get(unSide, curIdx)) continue;
+                            const uint8_t cls = wdl_class(side, curIdx);
+                            if (!thinkDoubleChase && cls != 2) continue;
+                            if (cls != 1 && cls != 2) continue;
+                            const uint16_t r0 = (uint16_t)(r0Start + u);
+                            const uint8_t* sqs0 = gr0.sqs[r0].sq;
+                            p.rank[g0] = r0;
+                            for (uint8_t k = 0; k < n0; ++k) {
+                                const uint8_t sq = sqs0[k], code = gr0.pieceType[k];
+                                p.board.sq[sq] = code;
+                                p.occupied.toggle(sq);
+                                const uint8_t t = piece_type(code);
+                                const int sd = side_of(code);
+                                if (t == QK) p.board.kingPos[sd] = (int8_t)sq;
+                                else if (t <= QC || t == QP) p.attackers[sd][p.attackCount[sd]++] = sq;
+                            }
+                            eval_stage2(curIdx, cls, p);
+                            for (uint8_t k = 0; k < n0; ++k) p.board.sq[sqs0[k]] = 0;
+                            p.occupied = outerOcc;
+                            p.board.kingPos[0] = outerK0; p.board.kingPos[1] = outerK1;
+                            p.attackCount[0] = outerAtk0; p.attackCount[1] = outerAtk1;
+                        }
+                    }
+                } else {
+                    for (uint64_t i = start; i < stop; ++i) {
+                        if (!bm_get(unSide, i)) continue;
+                        const uint8_t cls = wdl_class(side, i);
+                        if (!thinkDoubleChase && cls != 2) continue;
+                        if (cls != 1 && cls != 2) continue;
+                        RetroLayout::Position p;
+                        layout.decode<true>(i, p);
+                        eval_stage2(i, cls, p);
+                    }
+                }
+            }
+        });
+    }
+    const auto tS3Start = StageClock::now();
+
+    // Allocate Stage 3/4/5 bitmaps once and reuse across stages (saves extra 2*bmBytes spikes!).
+    LargeBuf<uint8_t> bmLoss, bmWin;
+    bmLoss.allocate(bmBytes, true);
+    bmWin.allocate(bmBytes, true);
+
+    // Hybrid dense/sparse Stage 3: avoid huge marked5000/markedA000 vectors on giant tables!
+    // Dense passes use bmLoss/bmWin (2 bits/slot) for exact synchronous Jacobi bit-clearing;
+    // once surviving count <= sparseCap, switch to compact sparse lists for fast tail rounds.
+    const uint64_t stage3SparseCap = std::min<uint64_t>(
+        std::max<uint64_t>(4096, count / 128ull),
+        sizeof(Index) == 8 ? (8ull << 20) : (16ull << 20));
+    std::vector<Index> sparseMarked[kStreams][2]; // [s][0=A000, 1=5000]
+    bool isSparseMarked[kStreams][2] = {};
+
+    auto eval_prune_one = [&](int s, int opp, int oppColor, bool odd, Index i, uint16_t w) -> uint16_t {
+        uint16_t nw = w;
+        if (odd) {
+            if ((nw & 0x5000u) == 0) return nw;
+            if (wdl_class(s, i) == 2u && (nw & kDtmChasing) && !(nw & kDtmEscaping))
+                nw &= ~kDtmChasing;
+            if (nw & 0x5000u) {
+                RetroLayout::Position p;
+                layout.decode<true>(i, p);
+                const Board& b = p.board;
+                const bool checkFlag = (nw & kDtmChecking) != 0;
+                const bool chaseFlag = (nw & kDtmChasing) != 0;
+                bool keepCheck = !checkFlag, keepChase = !chaseFlag;
+                uint32_t chaseMoves[256];
+                int chaseCount = 0;
+                layout.for_each_pseudo_pos(p, s, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t) {
+                    if (cap) return;
+                    const uint64_t c = get_child_slot(i, p, grp, slot, to);
+                    if (c >= count) return;
+                    const uint16_t cw = dtm[opp][c];
+                    if (cw == 0xFFFFu) return;
+                    if (checkFlag && (cw & kDtmEvadingCheck)) keepCheck = true;
+                    if (chaseFlag && (cw & kDtmEscaping)) {
+                        keepChase = true;
+                        if (chaseCount < 256) chaseMoves[chaseCount++] = make_move(from, to);
+                    }
+                });
+                if (!keepCheck) nw &= ~kDtmChecking;
+                if (!keepChase) nw &= ~kDtmChasing;
+                else if (chaseCount > 0) {
+                    const bool inCheck = layout.in_check(p, p.occupied, s, b.kingPos[s]);
+                    uint32_t realChase[256];
+                    int realCount = 0;
+                    for (int j = 0; j < chaseCount; ++j) {
+                        if (new_chase_targets(b, chaseMoves[j])) {
+                            if (!inCheck) { realCount = 1; break; }
+                            realChase[realCount++] = chaseMoves[j];
+                        }
+                    }
+                    if (realCount == 0) nw &= ~kDtmChasing;
+                    else if (inCheck) {
+                        bool supported = false;
+                        const uint16_t* dtmDest = dtm[SingleStream ? 0 : s].data();
+                        for (int j = 0; j < realCount && !supported; ++j) {
+                            RetroLayout::Position p1;
+                            uint64_t idx1 = 0;
+                            bool mir1 = false;
+                            if (!layout.make_quiet_pos(i, p, realChase[j], p1, idx1, mir1)) continue;
+                            layout.for_each_pseudo_pos(p1, oppColor, [&](uint8_t g2, uint8_t sl2, int from2, int to2, uint8_t cap2, uint8_t) {
+                                if (supported || cap2) return;
+                                const uint64_t c2 = layout.quiet_child_slot(idx1, p1, g2, sl2, to2);
+                                if (c2 >= count) return;
+                                const uint16_t cw2 = dtmDest[c2];
+                                if (cw2 != 0xFFFFu && (cw2 & kDtmChasing)) {
+                                    const uint32_t repMove = make_move(from2, to2);
+                                    if (!gives_check(p1.board, repMove) &&
+                                        escaped_chase_targets(p1.board, repMove)) {
+                                        supported = true;
+                                    }
+                                }
+                            });
+                        }
+                        if (!supported) nw &= ~kDtmChasing;
+                    }
+                }
+            }
+        } else {
+            if ((nw & 0xA000u) == 0) return nw;
+            if (wdl_class(s, i) == 1u && (nw & kDtmEscaping) && !(nw & kDtmChasing))
+                nw &= ~kDtmEscaping;
+            if (nw & 0xA000u) {
+                RetroLayout::Position p;
+                layout.decode<false>(i, p);
+                const Board& b = p.board;
+                if (nw & kDtmEvadingCheck) {
+                    bool supported = false;
+                    layout.for_each_pseudo_pos(p, s, [&](uint8_t grp, uint8_t slot, int, int to, uint8_t cap, uint8_t) {
+                        if (supported || cap) return;
+                        const uint64_t c = get_child_slot(i, p, grp, slot, to);
+                        if (c >= count) return;
+                        const uint16_t cw = dtm[opp][c];
+                        if (cw != 0xFFFFu && (cw & kDtmChecking)) supported = true;
+                    });
+                    if (!supported) nw &= ~kDtmEvadingCheck;
+                } else {
+                    bool supported = false;
+                    const uint16_t* dtmDest = dtm[SingleStream ? 0 : s].data();
+                    layout.for_each_pseudo_pos(p, s, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t) {
+                        if (supported || cap) return;
+                        const uint64_t c = get_child_slot(i, p, grp, slot, to);
+                        if (c >= count) return;
+                        const uint16_t cw = dtm[opp][c];
+                        if (cw == 0xFFFFu || !(cw & kDtmChasing)) return;
+                        const uint32_t mv = make_move(from, to);
+                        const ChaseTargets esc = escaped_chase_targets(b, mv);
+                        if (!esc) return;
+                        RetroLayout::Position p1;
+                        uint64_t idx1 = 0;
+                        bool mir1 = false;
+                        if (!layout.make_quiet_pos(i, p, mv, p1, idx1, mir1)) return;
+                        const ChaseTargets escOrient = mir1 ? esc.mirrored() : esc;
+                        layout.for_each_pseudo_pos(p1, oppColor, [&](uint8_t g2, uint8_t sl2, int from2, int to2, uint8_t cap2, uint8_t) {
+                            if (supported || cap2) return;
+                            const uint64_t c2 = layout.quiet_child_slot(idx1, p1, g2, sl2, to2);
+                            if (c2 >= count) return;
+                            const uint16_t cw2 = dtmDest[c2];
+                            if (cw2 != 0xFFFFu && (cw2 & kDtmEscaping) &&
+                                escOrient.overlaps(new_chase_targets(p1.board, make_move(from2, to2)))) {
+                                supported = true;
+                            }
+                        });
+                    });
+                    if (!supported) nw &= ~kDtmEscaping;
+                }
+            }
+        }
+        return nw;
+    };
+
+    // Stage 3: Mode 6 (candidate pruning)
+    for (int side = 0; side < kStreams; ++side) {
+        for (int step = 1; ; ++step) {
+            const bool odd = (step & 1) != 0;
+            const int s = SingleStream ? 0 : (odd ? (side ^ 1) : side);
+            const int opp = SingleStream ? 0 : (s ^ 1);
+            const int oppColor = s ^ 1;
+            const int slot = odd ? 1 : 0;
+            const uint16_t keepMask = odd ? 0x5000u : 0xA000u;
+
+            if (!isSparseMarked[s][slot]) {
+                // Dense synchronous Jacobi pass using bmLoss/bmWin (zero giant Index vectors!).
+                const uint16_t bit0 = odd ? kDtmChecking : kDtmEvadingCheck;
+                const uint16_t bit1 = odd ? kDtmChasing  : kDtmEscaping;
+                std::memset(bmLoss.data(), 0, bmBytes);
+                std::memset(bmWin.data(), 0, bmBytes);
+                std::atomic<bool> anyChanged{false};
+                std::atomic<uint64_t> survivingCount{0};
+                const uint16_t* arr = dtm[s].data();
+                uint8_t* clr0 = bmLoss.data();
+                uint8_t* clr1 = bmWin.data();
+
+                fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                    bool locChg = false;
+                    uint64_t locSurv = 0;
+                    for (uint64_t i = lo; i < hi; ++i) {
+                        const uint16_t w = arr[i];
+                        if (w == 0xFFFFu || (w & keepMask) == 0) continue;
+                        const uint16_t nw = eval_prune_one(s, opp, oppColor, odd, (Index)i, w);
+                        if (nw != w) {
+                            const uint16_t diff = (uint16_t)(w ^ nw);
+                            if (diff & bit0) bm_set(clr0, i);
+                            if (diff & bit1) bm_set(clr1, i);
+                            locChg = true;
+                        }
+                        if (nw & keepMask) ++locSurv;
+                    }
+                    if (locChg) anyChanged.store(true, std::memory_order_relaxed);
+                    if (locSurv) survivingCount.fetch_add(locSurv, std::memory_order_relaxed);
+                });
+
+                const uint64_t surv = survivingCount.load(std::memory_order_relaxed);
+                if (anyChanged.load(std::memory_order_relaxed)) {
+                    uint16_t* dst = dtm[s].data();
+                    fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                        for (uint64_t i = lo; i < hi; ++i) {
+                            uint16_t clr = 0;
+                            if (bm_get(clr0, i)) clr |= bit0;
+                            if (bm_get(clr1, i)) clr |= bit1;
+                            if (clr) dst[i] &= (uint16_t)~clr;
+                        }
+                    });
+                }
+                if (surv <= stage3SparseCap) {
+                    auto& dstList = sparseMarked[s][slot];
+                    dstList.clear();
+                    dstList.reserve((size_t)surv);
+                    std::vector<std::vector<Index>> locs(threads);
+                    std::atomic<uint64_t> next{0};
+                    parallel_workers(threads, [&](int tid) {
+                        auto& out = locs[tid];
+                        constexpr uint64_t batch = 8192;
+                        for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                            const uint64_t stop = std::min(count, start + batch);
+                            for (uint64_t i = start; i < stop; ++i) {
+                                const uint16_t w = arr[i];
+                                if (w != 0xFFFFu && (w & keepMask)) out.push_back((Index)i);
+                            }
+                        }
+                    });
+                    for (int t = 0; t < threads; ++t)
+                        dstList.insert(dstList.end(), locs[t].begin(), locs[t].end());
+                    isSparseMarked[s][slot] = true;
+                }
+                if (!anyChanged.load(std::memory_order_relaxed)) break;
+                continue;
+            }
+
+            auto& list = sparseMarked[s][slot];
+            if (list.empty()) break;
+
+            struct Update { Index idx; uint16_t word; };
+            std::vector<std::vector<Update>> updates(threads);
+            std::atomic<size_t> next{0};
+            const size_t n = list.size();
+            parallel_workers(threads, [&](int tid) {
+                auto& up = updates[tid];
+                constexpr size_t batch = 256;
+                for (size_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < n;) {
+                    const size_t stop = std::min(n, start + batch);
+                    for (size_t k = start; k < stop; ++k) {
+                        const Index i = list[k];
+                        const uint16_t w = dtm[s][i];
+                        if (w == 0xFFFFu) continue;
+                        const uint16_t nw = eval_prune_one(s, opp, oppColor, odd, i, w);
+                        if (nw != w) up.push_back({i, nw});
+                    }
+                }
+            });
+            bool anyChanged = false;
+            for (int t = 0; t < threads; ++t) {
+                for (const auto& u : updates[t]) { dtm[s][u.idx] = u.word; anyChanged = true; }
+            }
+            if (!anyChanged) break;
+            list.erase(std::remove_if(list.begin(), list.end(), [&](Index i) {
+                return (dtm[s][i] & keepMask) == 0;
+            }), list.end());
+        }
+    }
+
+    // Free A000 sparse lists immediately (no longer needed in Stage 4).
+    for (int s = 0; s < kStreams; ++s) std::vector<Index>().swap(sparseMarked[s][0]);
+    const auto tS4Start = StageClock::now();
+
+    // Stage 4: Modes 7, 8, 9 (closed-cycle loss seeding, parallelized)
+    for (int loser = 0; loser < kStreams; ++loser) {
+        const int winner = SingleStream ? 0 : (loser ^ 1);
+        std::memset(bmLoss.data(), 0, bmBytes);
+        std::memset(bmWin.data(), 0, bmBytes);
+        std::vector<Index> listLoss, listWin;
+
+        // Mode 7 (uses sparse list if built in Stage 3, otherwise dense linear scan!)
+        {
+            std::vector<std::vector<Index>> locLoss(threads), locWin(threads);
+            auto check_mode7 = [&](Index i, std::vector<Index>& ll, std::vector<Index>& lw) {
+                if (!bm_get(unsettled[loser].data(), i)) return;
+                const uint16_t ww = dtm[loser][i];
+                if ((ww & 0x5000u) == 0 || (ww & 0x5000u) == 0x5000u) return;
+                if (wdl_class(loser, i) != 1u) return;
+                RetroLayout::Position p;
+                layout.decode<false>(i, p);
+                const Board& b = p.board;
+                uint32_t moves[256];
+                const int nm = layout.gen_pseudo_pos(p, loser, moves, 256);
+                Index children[256];
+                int nCh = 0;
+                bool ok = true;
+                for (int j = 0; j < nm; ++j) {
+                    if (b.sq[move_to(moves[j])]) continue;
+                    const uint64_t c = get_child(i, p, moves[j]);
+                    if (c >= count) continue;
+                    const uint16_t cw = dtm[winner][c];
+                    if (cw == 0xFFFFu) continue;
+                    const bool match = ((ww & kDtmChecking) && (cw & kDtmEvadingCheck)) ||
+                                       ((ww & kDtmChasing) && (cw & kDtmEscaping));
+                    if (!match || wdl_class(winner, c) != 2u) { ok = false; break; }
+                    children[nCh++] = (Index)c;
+                }
+                if (!ok) return;
+                ll.push_back(i);
+                for (int j = 0; j < nCh; ++j) lw.push_back(children[j]);
+            };
+
+            int usedWorkers = threads;
+            if (isSparseMarked[loser][1]) {
+                const auto& src = sparseMarked[loser][1];
+                std::atomic<size_t> next{0};
+                const size_t n = src.size();
+                usedWorkers = (n >= 1024) ? threads : 1;
+                parallel_workers(usedWorkers, [&](int tid) {
+                    auto& ll = locLoss[tid];
+                    auto& lw = locWin[tid];
+                    constexpr size_t batch = 256;
+                    for (size_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < n;) {
+                        const size_t stop = std::min(n, start + batch);
+                        for (size_t k = start; k < stop; ++k) check_mode7(src[k], ll, lw);
+                    }
+                });
+            } else {
+                std::atomic<uint64_t> next{0};
+                parallel_workers(usedWorkers, [&](int tid) {
+                    auto& ll = locLoss[tid];
+                    auto& lw = locWin[tid];
+                    constexpr uint64_t batch = 4096;
+                    const uint16_t* arr = dtm[loser].data();
+                    const uint8_t* unL = unsettled[loser].data();
+                    for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                        const uint64_t stop = std::min(count, start + batch);
+                        for (uint64_t i = start; i < stop; ++i) {
+                            if (!bm_get(unL, i)) continue;
+                            const uint16_t ww = arr[i];
+                            if ((ww & 0x5000u) == 0 || (ww & 0x5000u) == 0x5000u) continue;
+                            check_mode7((Index)i, ll, lw);
+                        }
+                    }
+                });
+            }
+            for (int t = 0; t < usedWorkers; ++t) {
+                for (Index i : locLoss[t]) { bm_set(bmLoss.data(), i); listLoss.push_back(i); }
+                for (Index c : locWin[t]) {
+                    if (!bm_get(bmWin.data(), c)) { bm_set(bmWin.data(), c); listWin.push_back(c); }
+                }
+            }
+            std::vector<Index>().swap(sparseMarked[loser][1]);
+        }
+
+        // Mode 8: prune until closed cycle remains (parallel when lists are large)
+        for (int step = 2; ; ++step) {
+            bool changed = false;
+            if ((step & 1) == 0) {
+                const size_t n = listWin.size();
+                if (n < 1024) {
+                    std::vector<Index> nextWin;
+                    nextWin.reserve(n);
+                    for (Index i : listWin) {
+                        RetroLayout::Position p;
+                        layout.decode<false>(i, p);
+                        const Board& b = p.board;
+                        uint32_t moves[256];
+                        const int nm = layout.gen_pseudo_pos(p, winner, moves, 256);
+                        bool keep = false;
+                        for (int j = 0; j < nm; ++j) {
+                            if (b.sq[move_to(moves[j])]) continue;
+                            const uint64_t c = get_child(i, p, moves[j]);
+                            if (c < count && dtm[loser][c] != 0xFFFFu && bm_get(bmLoss.data(), c)) { keep = true; break; }
+                        }
+                        if (keep) nextWin.push_back(i);
+                        else { bm_clear(bmWin.data(), i); changed = true; }
+                    }
+                    listWin.swap(nextWin);
+                } else {
+                    std::vector<uint8_t> keepFlags(n, 0);
+                    fast_parallel_for(0, n, 256, threads, [&](uint64_t lo, uint64_t hi) {
+                        for (uint64_t k = lo; k < hi; ++k) {
+                            const Index i = listWin[(size_t)k];
+                            RetroLayout::Position p;
+                            layout.decode<false>(i, p);
+                            const Board& b = p.board;
+                            uint32_t moves[256];
+                            const int nm = layout.gen_pseudo_pos(p, winner, moves, 256);
+                            for (int j = 0; j < nm; ++j) {
+                                if (b.sq[move_to(moves[j])]) continue;
+                                const uint64_t c = get_child(i, p, moves[j]);
+                                if (c < count && dtm[loser][c] != 0xFFFFu && bm_get(bmLoss.data(), c)) {
+                                    keepFlags[(size_t)k] = 1; break;
+                                }
+                            }
+                        }
+                    });
+                    std::vector<Index> nextWin;
+                    nextWin.reserve(n);
+                    for (size_t k = 0; k < n; ++k) {
+                        if (keepFlags[k]) nextWin.push_back(listWin[k]);
+                        else { bm_clear(bmWin.data(), listWin[k]); changed = true; }
+                    }
+                    listWin.swap(nextWin);
+                }
+            } else {
+                const size_t n = listLoss.size();
+                if (n < 1024) {
+                    std::vector<Index> nextLoss;
+                    nextLoss.reserve(n);
+                    for (Index i : listLoss) {
+                        RetroLayout::Position p;
+                        layout.decode<false>(i, p);
+                        const Board& b = p.board;
+                        uint32_t moves[256];
+                        const int nm = layout.gen_pseudo_pos(p, loser, moves, 256);
+                        bool keep = true;
+                        for (int j = 0; j < nm; ++j) {
+                            if (b.sq[move_to(moves[j])]) continue;
+                            const uint64_t c = get_child(i, p, moves[j]);
+                            if (c < count && dtm[winner][c] != 0xFFFFu && !bm_get(bmWin.data(), c)) { keep = false; break; }
+                        }
+                        if (keep) nextLoss.push_back(i);
+                        else { bm_clear(bmLoss.data(), i); changed = true; }
+                    }
+                    listLoss.swap(nextLoss);
+                } else {
+                    std::vector<uint8_t> keepFlags(n, 1);
+                    fast_parallel_for(0, n, 256, threads, [&](uint64_t lo, uint64_t hi) {
+                        for (uint64_t k = lo; k < hi; ++k) {
+                            const Index i = listLoss[(size_t)k];
+                            RetroLayout::Position p;
+                            layout.decode<false>(i, p);
+                            const Board& b = p.board;
+                            uint32_t moves[256];
+                            const int nm = layout.gen_pseudo_pos(p, loser, moves, 256);
+                            for (int j = 0; j < nm; ++j) {
+                                if (b.sq[move_to(moves[j])]) continue;
+                                const uint64_t c = get_child(i, p, moves[j]);
+                                if (c < count && dtm[winner][c] != 0xFFFFu && !bm_get(bmWin.data(), c)) {
+                                    keepFlags[(size_t)k] = 0; break;
+                                }
+                            }
+                        }
+                    });
+                    std::vector<Index> nextLoss;
+                    nextLoss.reserve(n);
+                    for (size_t k = 0; k < n; ++k) {
+                        if (keepFlags[k]) nextLoss.push_back(listLoss[k]);
+                        else { bm_clear(bmLoss.data(), listLoss[k]); changed = true; }
+                    }
+                    listLoss.swap(nextLoss);
+                }
+            }
+            if (!changed) break;
+        }
+
+        for (Index i : listLoss) {
+            uint16_t w = dtm[loser][i];
+            if ((w & 0x0800u) == 0) w = (w & 0xF001u) | 1u;
+            else w &= 0xF7FFu;
+            dtm[loser][i] = w;
+            bm_clear(unsettled[loser].data(), i);
+        }
+    }
+    bmWin.reset();
+    const auto tS5Start = StageClock::now();
+
+    // Stage 5: Provisional distance propagation (degree-counted O(1) loser settlement +
+    // hybrid dense/sparse buckets + reuse bmLoss as settledWin!).
+    // Allocate seenBm (and optional remDeg) AFTER bmWin is freed.
+    LargeBuf<std::atomic<uint8_t>> seenBm;
+    seenBm.allocate(bmBytes, true);
+    LargeBuf<std::atomic<uint8_t>> remDeg;
+    const bool useRemDeg = remDeg.allocate((size_t)count, true);
+    LargeBuf<uint8_t>& settledWin = bmLoss;
+    const uint64_t stage5BucketCap = std::min<uint64_t>(
+        std::max<uint64_t>(4096, count / 64ull),
+        sizeof(Index) == 8 ? (16ull << 20) : (32ull << 20));
+    const uint64_t stage5CandPerThreadCap = std::max<uint64_t>(
+        2048, stage5BucketCap / (uint64_t)std::max(1, threads));
+
+    for (int winner = 0; winner < kStreams; ++winner) {
+        const int loser = SingleStream ? 0 : (winner ^ 1);
+        std::memset(settledWin.data(), 0, bmBytes);
+        if (useRemDeg) {
+            if (winner > 0) parallel_zero_bytes(remDeg.data(), (size_t)count, threads);
+            // Odometer pass: initialize remaining non-paired legal quiet degree for every
+            // unsettled losing position (1..254 = exact O(1) countdown, 255 = slow-path sentinel).
+            const uint16_t* dl = dtm[loser].data();
+            const uint16_t* dw = dtm[winner].data();
+            const uint8_t* ul = unsettled[loser].data();
+            std::atomic<uint8_t>* degArr = remDeg.data();
+            auto init_deg_one = [&](uint64_t idx, const RetroLayout::Position& p) {
+                const uint16_t w = dl[idx];
+                const bool wCheck = (w & kDtmChecking) != 0;
+                const bool wChase = (w & kDtmChasing) != 0;
+                uint32_t deg = 0;
+                layout.for_each_pseudo_pos(p, loser, [&](uint8_t grp, uint8_t slot, int, int to, uint8_t cap, uint8_t) {
+                    if (cap) return;
+                    const uint64_t c = get_child_slot(idx, p, grp, slot, to);
+                    if (c >= count) return;
+                    const uint16_t cw = dw[c];
+                    if (cw == 0xFFFFu) return;
+                    if ((wCheck && (cw & kDtmEvadingCheck)) || (wChase && (cw & kDtmEscaping)))
+                        return;
+                    ++deg;
+                });
+                degArr[idx].store((deg == 0 || deg >= 255u) ? uint8_t(255) : (uint8_t)deg,
+                                  std::memory_order_relaxed);
+            };
+            fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                if (canOdometer) {
+                    const uint8_t g0 = layout.activeGroups[0];
+                    const auto& gr0 = layout.group[g0];
+                    const uint64_t r0Radix = gr0.radix;
+                    const uint8_t n0 = gr0.pieceCount;
+                    uint64_t curIdx = lo;
+                    while (curIdx < hi) {
+                        uint64_t r0Start = 0;
+                        const uint64_t outerIdx = gr0.radixDiv.divmod(curIdx, r0Start);
+                        const uint64_t runLen = std::min<uint64_t>(r0Radix - r0Start, hi - curIdx);
+                        bool anyLoser = false;
+                        for (uint64_t u = 0; u < runLen; ++u) {
+                            const uint64_t idx = curIdx + u;
+                            if (bm_get(ul, idx) && wdl_class(loser, idx) == 1u &&
+                                (dl[idx] & 0x0801u) != 0x0800u) {
+                                anyLoser = true; break;
+                            }
+                        }
+                        if (!anyLoser) { curIdx += runLen; continue; }
+                        RetroLayout::Position p;
+                        if (!layout.decode_outer<false>(outerIdx, p)) { curIdx += runLen; continue; }
+                        const Squares outerOcc = p.occupied;
+                        const int8_t outerK0 = p.board.kingPos[0], outerK1 = p.board.kingPos[1];
+                        for (uint64_t u = 0; u < runLen; ++u, ++curIdx) {
+                            if (!bm_get(ul, curIdx) || wdl_class(loser, curIdx) != 1u) continue;
+                            if ((dl[curIdx] & 0x0801u) == 0x0800u) continue;
+                            const uint16_t r0 = (uint16_t)(r0Start + u);
+                            const uint8_t* sqs0 = gr0.sqs[r0].sq;
+                            p.rank[g0] = r0;
+                            for (uint8_t k = 0; k < n0; ++k) {
+                                const uint8_t sq = sqs0[k], code = gr0.pieceType[k];
+                                p.board.sq[sq] = code;
+                                p.occupied.toggle(sq);
+                                if (piece_type(code) == QK) p.board.kingPos[side_of(code)] = (int8_t)sq;
+                            }
+                            init_deg_one(curIdx, p);
+                            for (uint8_t k = 0; k < n0; ++k) p.board.sq[sqs0[k]] = 0;
+                            p.occupied = outerOcc;
+                            p.board.kingPos[0] = outerK0; p.board.kingPos[1] = outerK1;
+                        }
+                    }
+                } else {
+                    for (uint64_t idx = lo; idx < hi; ++idx) {
+                        if (!bm_get(ul, idx) || wdl_class(loser, idx) != 1u) continue;
+                        if ((dl[idx] & 0x0801u) == 0x0800u) continue;
+                        RetroLayout::Position p;
+                        layout.decode<false>(idx, p);
+                        init_deg_one(idx, p);
+                    }
+                }
+            });
+        }
+        std::vector<std::vector<Index>> winBucket(kDistance + 1), lossBucket(kDistance + 1);
+        std::vector<bool> winDense(kDistance + 1, false), lossDense(kDistance + 1, false);
+
+        // Pass 1: count initial seeds per distance (32 KiB) so dense layers never allocate giant vectors!
+        {
+            struct Counts { uint64_t win[kDistance + 1]{}; uint64_t loss[kDistance + 1]{}; };
+            std::vector<Counts> pcs(threads);
+            std::atomic<uint64_t> next{0};
+            parallel_workers(threads, [&](int tid) {
+                auto& C = pcs[tid];
+                constexpr uint64_t batch = 8192;
+                const uint16_t* dw = dtm[winner].data();
+                const uint16_t* dl = dtm[loser].data();
+                const uint8_t* uw = unsettled[winner].data();
+                const uint8_t* ul = unsettled[loser].data();
+                for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                    const uint64_t stop = std::min(count, start + batch);
+                    for (uint64_t i = start; i < stop; ++i) {
+                        const uint16_t wWin = dw[i];
+                        if (bm_get(uw, i) && (wWin & 0x0800u) && !(wWin & 1u)) {
+                            const uint32_t d = wWin & 0x07FFu;
+                            if (d <= kDistance) ++C.win[d];
+                        }
+                        const uint16_t wLoss = dl[i];
+                        if (!bm_get(ul, i) && wLoss != 0xFFFFu && (wLoss & 1u)) {
+                            const uint32_t d = wLoss & 0x07FFu;
+                            if (d <= kDistance) ++C.loss[d];
+                        }
+                    }
+                }
+            });
+            bool anySparseWin = false, anySparseLoss = false;
+            std::vector<uint64_t> totW(kDistance + 1, 0), totL(kDistance + 1, 0);
+            for (int t = 0; t < threads; ++t) {
+                for (uint32_t d = 0; d <= kDistance; ++d) {
+                    totW[d] += pcs[t].win[d];
+                    totL[d] += pcs[t].loss[d];
+                }
+            }
+            for (uint32_t d = 0; d <= kDistance; ++d) {
+                if (totW[d] > stage5BucketCap) winDense[d] = true;
+                else if (totW[d] > 0) { winBucket[d].reserve((size_t)totW[d]); anySparseWin = true; }
+                if (totL[d] > stage5BucketCap) lossDense[d] = true;
+                else if (totL[d] > 0) { lossBucket[d].reserve((size_t)totL[d]); anySparseLoss = true; }
+            }
+            if (anySparseWin || anySparseLoss) {
+                struct LocalBuckets {
+                    std::vector<std::vector<Index>> winB, lossB;
+                    LocalBuckets() : winB(kDistance + 1), lossB(kDistance + 1) {}
+                };
+                std::vector<LocalBuckets> lbs(threads);
+                next.store(0, std::memory_order_relaxed);
+                parallel_workers(threads, [&](int tid) {
+                    auto& wb = lbs[tid].winB;
+                    auto& lb = lbs[tid].lossB;
+                    constexpr uint64_t batch = 8192;
+                    const uint16_t* dw = dtm[winner].data();
+                    const uint16_t* dl = dtm[loser].data();
+                    const uint8_t* uw = unsettled[winner].data();
+                    const uint8_t* ul = unsettled[loser].data();
+                    for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                        const uint64_t stop = std::min(count, start + batch);
+                        for (uint64_t i = start; i < stop; ++i) {
+                            if (anySparseWin) {
+                                const uint16_t wWin = dw[i];
+                                if (bm_get(uw, i) && (wWin & 0x0800u) && !(wWin & 1u)) {
+                                    const uint32_t d = wWin & 0x07FFu;
+                                    if (d <= kDistance && !winDense[d]) wb[d].push_back((Index)i);
+                                }
+                            }
+                            if (anySparseLoss) {
+                                const uint16_t wLoss = dl[i];
+                                if (!bm_get(ul, i) && wLoss != 0xFFFFu && (wLoss & 1u)) {
+                                    const uint32_t d = wLoss & 0x07FFu;
+                                    if (d <= kDistance && !lossDense[d]) lb[d].push_back((Index)i);
+                                }
+                            }
+                        }
+                    }
+                });
+                for (uint32_t d = 0; d <= kDistance; ++d) {
+                    for (int t = 0; t < threads; ++t) {
+                        if (!lbs[t].winB[d].empty())
+                            winBucket[d].insert(winBucket[d].end(), lbs[t].winB[d].begin(), lbs[t].winB[d].end());
+                        if (!lbs[t].lossB[d].empty())
+                            lossBucket[d].insert(lossBucket[d].end(), lbs[t].lossB[d].begin(), lbs[t].lossB[d].end());
+                    }
+                }
+            }
+        }
+
+        auto push_win_bucket = [&](uint32_t d, Index p) {
+            if (winDense[d]) return;
+            winBucket[d].push_back(p);
+            if (winBucket[d].size() > stage5BucketCap) {
+                winDense[d] = true;
+                std::vector<Index>().swap(winBucket[d]);
+            }
+        };
+        auto push_loss_bucket = [&](uint32_t d, Index p) {
+            if (lossDense[d]) return;
+            lossBucket[d].push_back(p);
+            if (lossBucket[d].size() > stage5BucketCap) {
+                lossDense[d] = true;
+                std::vector<Index>().swap(lossBucket[d]);
+            }
+        };
+
+        uint32_t curPhase = phase[winner];
+        for (uint32_t st = 2; ; ++st) {
+            if (st > kDistance) return false;
+            const uint32_t prev = st - 1;
+            bool anySettled = false;
+
+            if (prev & 1u) {
+                const bool isDense = lossDense[prev];
+                auto& src = lossBucket[prev];
+                if (isDense || !src.empty()) {
+                    std::vector<std::vector<Index>> localCand(threads);
+                    std::atomic<bool> candOverflow{false};
+                    auto emit_from_loss = [&](int tid, Index idx) {
+                        const uint16_t w = dtm[loser][idx];
+                        if (w == 0xFFFFu || (w & 0x07FFu) != prev || bm_get(unsettled[loser].data(), idx))
+                            return;
+                        auto emit = [&](Index pred) {
+                            if (bm_get(unsettled[winner].data(), pred) &&
+                                bm_atomic_set(seenBm.data(), pred)) {
+                                if (!candOverflow.load(std::memory_order_relaxed)) {
+                                    auto& out = localCand[tid];
+                                    out.push_back(pred);
+                                    if (out.size() > stage5CandPerThreadCap) {
+                                        candOverflow.store(true, std::memory_order_relaxed);
+                                        std::vector<Index>().swap(out);
+                                    }
+                                }
+                            }
+                        };
+                        if (SingleStream) layout.predecessors_sym(idx, emit);
+                        else layout.predecessors(idx, winner, emit);
+                    };
+
+                    if (isDense) {
+                        std::vector<Index>().swap(src);
+                        std::atomic<uint64_t> next{0};
+                        parallel_workers(threads, [&](int tid) {
+                            constexpr uint64_t batch = 4096;
+                            const uint16_t* dl = dtm[loser].data();
+                            const uint8_t* ul = unsettled[loser].data();
+                            for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                                const uint64_t stop = std::min(count, start + batch);
+                                for (uint64_t i = start; i < stop; ++i) {
+                                    const uint16_t w = dl[i];
+                                    if (w != 0xFFFFu && (w & 0x07FFu) == prev && !bm_get(ul, i))
+                                        emit_from_loss(tid, (Index)i);
+                                }
+                            }
+                        });
+                    } else {
+                        std::atomic<size_t> next{0};
+                        const size_t n = src.size();
+                        parallel_workers(threads, [&](int tid) {
+                            constexpr size_t batch = 256;
+                            for (size_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < n;) {
+                                const size_t stop = std::min(n, start + batch);
+                                for (size_t k = start; k < stop; ++k) emit_from_loss(tid, src[k]);
+                            }
+                        });
+                        std::vector<Index>().swap(src);
+                    }
+
+                    if (!candOverflow.load(std::memory_order_relaxed)) {
+                        for (int t = 0; t < threads; ++t) {
+                            for (Index p : localCand[t]) {
+                                seenBm[p >> 3].store(0, std::memory_order_relaxed);
+                                anySettled = true;
+                                const uint16_t oldW = dtm[winner][p];
+                                const bool alreadyInBucket = ((oldW & 0x0801u) == 0x0800u) && ((oldW & 0x07FFu) == st);
+                                dtm[winner][p] = (oldW & 0xF000u) | (uint16_t)st;
+                                bm_clear(unsettled[winner].data(), p);
+                                bm_set(settledWin.data(), p);
+                                if (!alreadyInBucket) push_win_bucket(st, p);
+                            }
+                        }
+                    } else {
+                        localCand.clear();
+                        winDense[st] = true;
+                        std::vector<Index>().swap(winBucket[st]);
+                        std::atomic<bool> settledAtom{false};
+                        std::atomic<uint8_t>* sb = seenBm.data();
+                        uint16_t* dw = dtm[winner].data();
+                        uint8_t* uw = unsettled[winner].data();
+                        uint8_t* sw = settledWin.data();
+                        fast_parallel_for(0, bmBytes, 512, threads, [&](uint64_t bLo, uint64_t bHi) {
+                            bool locSet = false;
+                            for (uint64_t b = bLo; b < bHi; ++b) {
+                                uint8_t m = sb[b].load(std::memory_order_relaxed);
+                                if (!m) continue;
+                                sb[b].store(0, std::memory_order_relaxed);
+                                locSet = true;
+                                const uint64_t base = b << 3;
+                                while (m) {
+                                    const unsigned bit = ctz64(m);
+                                    m &= (uint8_t)(m - 1);
+                                    const uint64_t p = base + bit;
+                                    if (p >= count) break;
+                                    dw[p] = (dw[p] & 0xF000u) | (uint16_t)st;
+                                    bm_clear(uw, p);
+                                    bm_set(sw, p);
+                                }
+                            }
+                            if (locSet) settledAtom.store(true, std::memory_order_relaxed);
+                        });
+                        if (settledAtom.load(std::memory_order_relaxed)) anySettled = true;
+                    }
+                }
+            } else {
+                const bool isDense = winDense[prev];
+                auto& src = winBucket[prev];
+                if (isDense || !src.empty()) {
+                    if (isDense) {
+                        std::vector<Index>().swap(src);
+                        uint16_t* dw = dtm[winner].data();
+                        uint8_t* sw = settledWin.data();
+                        uint8_t* uw = unsettled[winner].data();
+                        fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                            for (uint64_t idx = lo; idx < hi; ++idx) {
+                                const uint16_t w = dw[idx];
+                                if (w != 0xFFFFu && (w & 0x07FFu) == prev && (w & 0x0801u) == 0x0800u) {
+                                    dw[idx] = w & 0xF7FFu;
+                                    bm_set(sw, idx);
+                                    bm_clear(uw, idx);
+                                }
+                            }
+                        });
+                    } else {
+                        for (Index idx : src) {
+                            uint16_t w = dtm[winner][idx];
+                            if (w != 0xFFFFu && (w & 0x07FFu) == prev && (w & 0x0801u) == 0x0800u) {
+                                dtm[winner][idx] = w & 0xF7FFu;
+                                bm_set(settledWin.data(), idx);
+                                bm_clear(unsettled[winner].data(), idx);
+                            }
+                        }
+                    }
+
+                    std::vector<std::vector<Index>> localCand(threads);
+                    std::vector<std::vector<Index>> localDirect(threads);
+                    std::atomic<bool> candOverflow{false};
+                    auto emit_from_win = [&](int tid, Index idx) {
+                        const uint16_t w = dtm[winner][idx];
+                        if (w == 0xFFFFu || (w & 0x07FFu) != prev || bm_get(unsettled[winner].data(), idx))
+                            return;
+                        if (useRemDeg) {
+                            const bool cEvade = (w & kDtmEvadingCheck) != 0;
+                            const bool cEscape = (w & kDtmEscaping) != 0;
+                            const uint16_t* dl = dtm[loser].data();
+                            std::atomic<uint8_t>* degArr = remDeg.data();
+                            auto emit = [&](Index pred) {
+                                const uint8_t curD = degArr[pred].load(std::memory_order_relaxed);
+                                if (curD == 0) return;
+                                if (curD == 255) {
+                                    if (bm_get(unsettled[loser].data(), pred) &&
+                                        bm_atomic_set(seenBm.data(), pred)) {
+                                        if (!candOverflow.load(std::memory_order_relaxed)) {
+                                            auto& out = localCand[tid];
+                                            out.push_back(pred);
+                                            if (out.size() > stage5CandPerThreadCap) {
+                                                candOverflow.store(true, std::memory_order_relaxed);
+                                                std::vector<Index>().swap(out);
+                                            }
+                                        }
+                                    }
+                                    return;
+                                }
+                                if (cEvade || cEscape) {
+                                    const uint16_t pw = dl[pred];
+                                    if ((cEvade && (pw & kDtmChecking)) ||
+                                        (cEscape && (pw & kDtmChasing))) {
+                                        return;
+                                    }
+                                }
+                                if (degArr[pred].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                                    if (!candOverflow.load(std::memory_order_relaxed)) {
+                                        auto& out = localDirect[tid];
+                                        out.push_back(pred);
+                                        if (out.size() > stage5CandPerThreadCap) {
+                                            candOverflow.store(true, std::memory_order_relaxed);
+                                            for (Index x : out) bm_atomic_set(seenBm.data(), x);
+                                            std::vector<Index>().swap(out);
+                                        }
+                                    } else {
+                                        bm_atomic_set(seenBm.data(), pred);
+                                    }
+                                }
+                            };
+                            if (SingleStream) layout.predecessors_sym(idx, emit);
+                            else layout.predecessors(idx, loser, emit);
+                        } else {
+                            auto emit = [&](Index pred) {
+                                if (bm_get(unsettled[loser].data(), pred) &&
+                                    bm_atomic_set(seenBm.data(), pred)) {
+                                    if (!candOverflow.load(std::memory_order_relaxed)) {
+                                        auto& out = localCand[tid];
+                                        out.push_back(pred);
+                                        if (out.size() > stage5CandPerThreadCap) {
+                                            candOverflow.store(true, std::memory_order_relaxed);
+                                            std::vector<Index>().swap(out);
+                                        }
+                                    }
+                                }
+                            };
+                            if (SingleStream) layout.predecessors_sym(idx, emit);
+                            else layout.predecessors(idx, loser, emit);
+                        }
+                    };
+
+                    if (isDense) {
+                        std::atomic<uint64_t> next{0};
+                        parallel_workers(threads, [&](int tid) {
+                            constexpr uint64_t batch = 4096;
+                            const uint16_t* dw = dtm[winner].data();
+                            const uint8_t* uw = unsettled[winner].data();
+                            for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                                const uint64_t stop = std::min(count, start + batch);
+                                for (uint64_t i = start; i < stop; ++i) {
+                                    const uint16_t w = dw[i];
+                                    if (w != 0xFFFFu && (w & 0x07FFu) == prev && !bm_get(uw, i))
+                                        emit_from_win(tid, (Index)i);
+                                }
+                            }
+                        });
+                    } else {
+                        std::atomic<size_t> next{0};
+                        const size_t n = src.size();
+                        parallel_workers(threads, [&](int tid) {
+                            constexpr size_t batch = 256;
+                            for (size_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < n;) {
+                                const size_t stop = std::min(n, start + batch);
+                                for (size_t k = start; k < stop; ++k) emit_from_win(tid, src[k]);
+                            }
+                        });
+                        std::vector<Index>().swap(src);
+                    }
+
+                    auto check_all_proved = [&](Index idx) -> bool {
+                        if (wdl_class(loser, idx) != 1u) return false;
+                        const uint16_t w = dtm[loser][idx];
+                        if (bm_get(unsettled[loser].data(), idx) && (w & 0x0801u) == 0x0800u) return false;
+                        RetroLayout::Position p;
+                        layout.decode<false>(idx, p);
+                        bool ok = true;
+                        layout.for_each_pseudo_pos(p, loser, [&](uint8_t grp, uint8_t slot, int, int to, uint8_t cap, uint8_t) {
+                            if (!ok || cap) return;
+                            const uint64_t c = get_child_slot(idx, p, grp, slot, to);
+                            if (c >= count) return;
+                            const uint16_t cw = dtm[winner][c];
+                            if (cw == 0xFFFFu) return;
+                            const bool pairedFlag =
+                                ((w & kDtmChecking) && (cw & kDtmEvadingCheck)) ||
+                                ((w & kDtmChasing) && (cw & kDtmEscaping));
+                            if (!pairedFlag && !bm_get(settledWin.data(), c)) ok = false;
+                        });
+                        return ok;
+                    };
+
+                    if (!candOverflow.load(std::memory_order_relaxed)) {
+                        // Direct O(1) degree-zero settlements (zero decode / zero move gen!).
+                        for (int t = 0; t < threads; ++t) {
+                            for (Index p : localDirect[t]) {
+                                anySettled = true;
+                                const uint16_t w = dtm[loser][p];
+                                uint32_t finalSt = st;
+                                if ((w & 0x0801u) == 0x0801u && (w & 0x07FFu) > finalSt)
+                                    finalSt = w & 0x07FFu;
+                                dtm[loser][p] = (w & 0xF000u) | (uint16_t)finalSt;
+                                bm_clear(unsettled[loser].data(), p);
+                                push_loss_bucket(finalSt, p);
+                                if (finalSt > curPhase) curPhase = finalSt;
+                            }
+                        }
+                        size_t totalCand = 0;
+                        for (int t = 0; t < threads; ++t) {
+                            totalCand += localCand[t].size();
+                            for (Index p : localCand[t]) seenBm[p >> 3].store(0, std::memory_order_relaxed);
+                        }
+                        if (totalCand > 0) {
+                            std::vector<std::vector<Index>> localSettled(threads);
+                            // Work-steal slices across localCand[0..threads-1] without merging into a duplicate vector!
+                            struct Slice { const Index* ptr; size_t len; };
+                            std::vector<Slice> slices;
+                            constexpr size_t batch = 256;
+                            for (int t = 0; t < threads; ++t) {
+                                const auto& lc = localCand[t];
+                                for (size_t off = 0; off < lc.size(); off += batch)
+                                    slices.push_back({lc.data() + off, std::min(batch, lc.size() - off)});
+                            }
+                            std::atomic<size_t> nextSlice{0};
+                            parallel_workers(threads, [&](int tid) {
+                                auto& out = localSettled[tid];
+                                for (size_t si; (si = nextSlice.fetch_add(1, std::memory_order_relaxed)) < slices.size();) {
+                                    const auto& sl = slices[si];
+                                    for (size_t k = 0; k < sl.len; ++k) {
+                                        if (check_all_proved(sl.ptr[k])) out.push_back(sl.ptr[k]);
+                                    }
+                                }
+                            });
+                            for (int t = 0; t < threads; ++t) {
+                                for (Index p : localSettled[t]) {
+                                    anySettled = true;
+                                    const uint16_t w = dtm[loser][p];
+                                    uint32_t finalSt = st;
+                                    if ((w & 0x0801u) == 0x0801u && (w & 0x07FFu) > finalSt)
+                                        finalSt = w & 0x07FFu;
+                                    dtm[loser][p] = (w & 0xF000u) | (uint16_t)finalSt;
+                                    bm_clear(unsettled[loser].data(), p);
+                                    if (useRemDeg) remDeg[p].store(0, std::memory_order_relaxed);
+                                    push_loss_bucket(finalSt, p);
+                                    if (finalSt > curPhase) curPhase = finalSt;
+                                }
+                            }
+                        }
+                    } else {
+                        for (int t = 0; t < threads; ++t) {
+                            for (Index x : localDirect[t]) bm_atomic_set(seenBm.data(), x);
+                            std::vector<Index>().swap(localDirect[t]);
+                        }
+                        localCand.clear();
+                        std::atomic<bool> settledAtom{false};
+                        std::atomic<uint32_t> maxStAtom{curPhase};
+                        std::atomic<uint8_t> newDenseFlags[kDistance + 1];
+                        for (uint32_t d = 0; d <= kDistance; ++d) newDenseFlags[d].store(0, std::memory_order_relaxed);
+                        std::atomic<uint8_t>* sb = seenBm.data();
+                        uint16_t* dl = dtm[loser].data();
+                        uint8_t* ul = unsettled[loser].data();
+                        std::atomic<uint8_t>* degArr = useRemDeg ? remDeg.data() : nullptr;
+                        fast_parallel_for(0, bmBytes, 512, threads, [&](uint64_t bLo, uint64_t bHi) {
+                            bool locSet = false;
+                            uint32_t locMax = curPhase;
+                            for (uint64_t b = bLo; b < bHi; ++b) {
+                                uint8_t m = sb[b].load(std::memory_order_relaxed);
+                                if (!m) continue;
+                                sb[b].store(0, std::memory_order_relaxed);
+                                const uint64_t base = b << 3;
+                                while (m) {
+                                    const unsigned bit = ctz64(m);
+                                    m &= (uint8_t)(m - 1);
+                                    const uint64_t p = base + bit;
+                                    if (p >= count) break;
+                                    if (useRemDeg) {
+                                        const uint8_t dRem = degArr[p].load(std::memory_order_relaxed);
+                                        if (dRem == 0) {
+                                            if (!bm_get(ul, p)) continue;
+                                        } else if (dRem == 255) {
+                                            if (!check_all_proved((Index)p)) continue;
+                                            degArr[p].store(0, std::memory_order_relaxed);
+                                        } else {
+                                            continue;
+                                        }
+                                    } else {
+                                        if (!check_all_proved((Index)p)) continue;
+                                    }
+                                    locSet = true;
+                                    const uint16_t w = dl[p];
+                                    uint32_t finalSt = st;
+                                    if ((w & 0x0801u) == 0x0801u && (w & 0x07FFu) > finalSt)
+                                        finalSt = w & 0x07FFu;
+                                    // Preserves 0xF000 flags (safe even in SingleStream!).
+                                    dl[p] = (w & 0xF000u) | (uint16_t)finalSt;
+                                    bm_clear(ul, p);
+                                    newDenseFlags[finalSt].store(1, std::memory_order_relaxed);
+                                    if (finalSt > locMax) locMax = finalSt;
+                                }
+                            }
+                            if (locSet) settledAtom.store(true, std::memory_order_relaxed);
+                            uint32_t prevMax = maxStAtom.load(std::memory_order_relaxed);
+                            while (locMax > prevMax &&
+                                   !maxStAtom.compare_exchange_weak(prevMax, locMax, std::memory_order_relaxed)) {}
+                        });
+                        if (settledAtom.load(std::memory_order_relaxed)) {
+                            anySettled = true;
+                            curPhase = maxStAtom.load(std::memory_order_relaxed);
+                            for (uint32_t d = st; d <= kDistance; ++d) {
+                                if (newDenseFlags[d].load(std::memory_order_relaxed)) {
+                                    lossDense[d] = true;
+                                    std::vector<Index>().swap(lossBucket[d]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!anySettled && st > curPhase) break;
+        }
+    }
+    remDeg.reset();
+    bmLoss.reset();
+    seenBm.reset();
+    for (int s = 0; s < kStreams; ++s) unsettled[s].reset();
+    const auto tS5End = StageClock::now();
+    if (prof_enabled()) {
+        auto ms = [](StageClock::time_point a, StageClock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        std::fprintf(stderr, "[prof] dtm-seed-split s1=%.1f s2=%.1f s3=%.1f s4=%.1f s5=%.1f ms\n",
+                     ms(tS1Start, tS2Start), ms(tS2Start, tS3Start), ms(tS3Start, tS4Start),
+                     ms(tS4Start, tS5Start), ms(tS5Start, tS5End));
+    }
+
+    // Mode 10: install WDL bit (0x800) from parity of provisional distance
+    fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+        for (int s = 0; s < kStreams; ++s) {
+            for (uint64_t i = lo; i < hi; ++i) {
+                uint16_t w = dtm[s][i];
+                if (w != 0xFFFFu && (w & 0x07FFu) != 0) {
+                    w = (w & 1u) ? (w & ~kDtmWin) : (w | kDtmWin);
+                    dtm[s][i] = w;
+                }
+            }
+        }
+    });
+
+    // Mode 15: verify provisional DTM matches DTC WDL on every legal slot
+    std::atomic<bool> mismatch{false};
+    fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+        for (int s = 0; s < kStreams; ++s) {
+            for (uint64_t i = lo; i < hi; ++i) {
+                if (!is_valid(s, i)) continue;
+                const uint16_t w = dtm[s][i];
+                const uint8_t cls = wdl_class(s, i);
+                const uint16_t d = w & 0x07FFu;
+                if (cls == 0 && d != 0) mismatch.store(true, std::memory_order_relaxed);
+                else if (cls == 2 && (d == 0 || !(w & kDtmWin))) mismatch.store(true, std::memory_order_relaxed);
+                else if (cls == 1 && (d == 0 || (w & kDtmWin))) mismatch.store(true, std::memory_order_relaxed);
+            }
+        }
+    });
+    return !mismatch.load();
+}
+
+template<class Index, bool SingleStream, class Capture>
+bool seed_repetition_dtm_impl(const RetroLayout& layout,
+                              const LargeBuf<uint8_t> (&valid)[2],
+                              const LargeBuf<uint8_t> (&wdl)[2],
+                              LargeBuf<uint16_t> (&dtm)[2],
+                              bool thinkDoubleChase, Capture&& capture, int threads) {
+    return seed_repetition_dtm_generic<Index, SingleStream>(
+        layout,
+        [&](int s, uint64_t i) { return bm_get(valid[s].data(), i); },
+        [&](int s, uint64_t i) { return wdl_get2(wdl[s].data(), i); },
+        dtm, thinkDoubleChase, std::forward<Capture>(capture), threads);
+}
+
+// ---------------------------------------------------------------------------
+// uint64-capable, parallelized refine_repetition_dtm
+// ---------------------------------------------------------------------------
+template<class Index, bool SingleStream>
+bool refine_repetition_dtm_impl(const RetroLayout& layout,
+                                uint16_t* dtmPlanes[2],
+                                bool thinkDoubleChase,
+                                const std::function<uint16_t(uint8_t, int, const Board&)>& capture,
+                                int threads) {
+    constexpr int kStreams = SingleStream ? 1 : 2;
+    const uint64_t count = layout.count;
+    const auto relevant = [](uint16_t code, bool win) {
+        return code < kInvalid && (code & kDtmPly) && bool(code & kDtmWin) == win;
+    };
+    DtmQuietLookup lookup = [&](const Board& b, int side) -> uint16_t {
+        uint64_t index = 0;
+        if (SingleStream && side == 1) {
+            Board m = b;
+            m.flip_material();
+            return rank_config_board_to_index(layout.cfg, m, index) ? dtmPlanes[0][index] : 0;
+        }
+        return rank_config_board_to_index(layout.cfg, b, index) ? dtmPlanes[SingleStream ? 0 : side][index] : 0;
+    };
+
+    auto eval_one = [&](Index index, int side, bool win, unsigned layer, uint16_t& newWordOut) -> bool {
+        const int opp = SingleStream ? 0 : (side ^ 1);
+        const uint16_t parent = dtmPlanes[side][index];
+        const unsigned distance = unsigned(parent & kDtmPly);
+        if (!relevant(parent, win) || (distance != layer && !(win && distance == layer + 1))) return false;
+        RetroLayout::Position p;
+        layout.decode<false>(index, p);
+        auto& b = p.board;
+        uint32_t moves[256];
+        DtmReply replies[256];
+        unsigned rcount = 0, bestQuiet = kDtmPly + 1;
+        const int n = layout.gen_pseudo_pos(p, side, moves, 256);
+        for (int j = 0; j < n; ++j) {
+            if (b.sq[move_to(moves[j])]) continue;
+            const uint64_t child = SingleStream ? layout.quiet_child_sym(p, moves[j])
+                                                : layout.quiet_child(index, p, moves[j]);
+            if (child >= count) continue;
+            const uint16_t code = dtmPlanes[opp][child];
+            if (!relevant(code, !win)) continue;
+            replies[rcount++] = {moves[j], code};
+            bestQuiet = std::min(bestQuiet, unsigned(code & kDtmPly));
+        }
+        if (!rcount) return false;
+        unsigned candidate = 0;
+        if (!win) {
+            candidate = dtm_loss_candidate(b, parent, replies, rcount);
+        } else {
+            if (bestQuiet + 1 <= distance) return false;
+            unsigned cap = 0;
+            for (int j = 0; j < n; ++j) {
+                const auto victim = b.sq[move_to(moves[j])];
+                if (!victim) continue;
+                b.make(moves[j]);
+                if (!b.in_check(side)) {
+                    const uint16_t code = capture(victim, side ^ 1, b);
+                    if (relevant(code, false)) {
+                        const unsigned d = unsigned(code & kDtmPly);
+                        const unsigned edge = d + (d & 1u);
+                        cap = cap ? std::min(cap, edge) : edge;
+                    }
+                }
+                b.unmake(moves[j], victim);
+            }
+            if (cap && cap <= distance) return false;
+            candidate = dtm_win_candidate(b, side, parent, replies, rcount, thinkDoubleChase, cap != 0, lookup);
+            if (cap) candidate = std::min(candidate, cap);
+        }
+        if (candidate <= distance) return false;
+        if (candidate > kDtmPly) { newWordOut = 0xFFFFu; return true; }
+        newWordOut = (uint16_t)((parent & ~kDtmPly) | uint16_t(candidate));
+        return true;
+    };
+
+    const size_t bmBytes = (size_t)((count + 7) / 8);
+    LargeBuf<std::atomic<uint8_t>> seenBm;
+    seenBm.allocate(bmBytes, true);
+
+    auto propagate = [&](const std::vector<Index>& changed, int side, bool win, unsigned layer,
+                         std::vector<Index>& pending) {
+        pending.clear();
+        const size_t n = changed.size();
+        if (n < 512 || threads <= 1) {
+            for (const auto index : changed) {
+                auto emit = [&](Index pred) {
+                    const uint16_t code = dtmPlanes[side][pred];
+                    const unsigned d = unsigned(code & kDtmPly);
+                    if (relevant(code, win) && (d == layer || (win && d == layer + 1)))
+                        pending.push_back(pred);
+                };
+                if (SingleStream) layout.predecessors_sym(index, emit);
+                else layout.predecessors(index, side, emit);
+            }
+            std::sort(pending.begin(), pending.end());
+            pending.erase(std::unique(pending.begin(), pending.end()), pending.end());
+            return;
+        }
+        std::vector<std::vector<Index>> local(threads);
+        std::atomic<size_t> next{0};
+        parallel_workers(threads, [&](int tid) {
+            auto& out = local[tid];
+            constexpr size_t batch = 256;
+            for (size_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < n;) {
+                const size_t stop = std::min(n, start + batch);
+                for (size_t k = start; k < stop; ++k) {
+                    auto emit = [&](Index pred) {
+                        const uint16_t code = dtmPlanes[side][pred];
+                        const unsigned d = unsigned(code & kDtmPly);
+                        if (relevant(code, win) && (d == layer || (win && d == layer + 1)) &&
+                            bm_atomic_set(seenBm.data(), pred))
+                            out.push_back(pred);
+                    };
+                    if (SingleStream) layout.predecessors_sym(changed[k], emit);
+                    else layout.predecessors(changed[k], side, emit);
+                }
+            }
+        });
+        for (int t = 0; t < threads; ++t)
+            pending.insert(pending.end(), local[t].begin(), local[t].end());
+        for (Index p : pending) seenBm[p >> 3].store(0, std::memory_order_relaxed);
+        std::sort(pending.begin(), pending.end());
+    };
+
+    const uint64_t refineDenseCut = std::min<uint64_t>(
+        std::max<uint64_t>(4096, count / 256ull),
+        sizeof(Index) == 8 ? (4ull << 20) : (8ull << 20));
+    const uint64_t refineWindowCap = std::min<uint64_t>(
+        std::max<uint64_t>(16384, count / 64ull),
+        sizeof(Index) == 8 ? (16ull << 20) : (32ull << 20));
+
+    for (int winner = 0; winner < kStreams; ++winner) {
+        const int loser = SingleStream ? 0 : (winner ^ 1);
+        std::vector<uint64_t> layerCount(kDtmPly + 1, 0);
+        unsigned maxDistance = 0;
+
+        // Pass 1: count losses per distance (16 KiB) instead of allocating a 200+ GiB global losses vector!
+        {
+            struct LocCnt { uint64_t cnt[kDtmPly + 1]{}; unsigned maxD = 0; };
+            std::vector<LocCnt> locs(threads);
+            std::atomic<uint64_t> next{0};
+            parallel_workers(threads, [&](int tid) {
+                auto& L = locs[tid];
+                constexpr uint64_t batch = 8192;
+                const uint16_t* arr = dtmPlanes[loser];
+                for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                    const uint64_t stop = std::min(count, start + batch);
+                    for (uint64_t i = start; i < stop; ++i) {
+                        const uint16_t code = arr[i];
+                        if (!relevant(code, false)) continue;
+                        const unsigned d = unsigned(code & kDtmPly);
+                        if (d >= 3) ++L.cnt[d];
+                        if (d > L.maxD) L.maxD = d;
+                    }
+                }
+            });
+            for (int t = 0; t < threads; ++t) {
+                if (locs[t].maxD > maxDistance) maxDistance = locs[t].maxD;
+                for (unsigned d = 3; d <= kDtmPly; ++d) layerCount[d] += locs[t].cnt[d];
+            }
+        }
+
+        // Bounded sparse window cache (<= refineWindowCap entries total, max ~128 MiB!).
+        std::vector<std::vector<Index>> sparseBuckets(kDtmPly + 1);
+        std::vector<bool> cached(kDtmPly + 1, false);
+        std::vector<Index> changed, pending;
+
+        auto record_refined_loss = [&](unsigned nd, Index idx) {
+            ++layerCount[nd];
+            if (cached[nd]) {
+                sparseBuckets[nd].push_back(idx);
+                if (sparseBuckets[nd].size() >= refineDenseCut) {
+                    cached[nd] = false;
+                    std::vector<Index>().swap(sparseBuckets[nd]);
+                }
+            }
+        };
+
+        for (unsigned layer = 3; layer <= maxDistance; ++layer) {
+            if (layer > kDtmPly) return false;
+            if (!cached[layer] && layerCount[layer] == 0) continue;
+
+            auto eval = [&](const std::vector<Index>& work, int side, bool win) {
+                changed.clear();
+                const size_t n = work.size();
+                if (!win && n >= 1024 && threads > 1) {
+                    struct Up { Index idx; uint16_t word; };
+                    std::vector<std::vector<Up>> ups(threads);
+                    std::atomic<size_t> next{0};
+                    parallel_workers(threads, [&](int tid) {
+                        auto& u = ups[tid];
+                        constexpr size_t batch = 256;
+                        for (size_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < n;) {
+                            const size_t stop = std::min(n, start + batch);
+                            for (size_t k = start; k < stop; ++k) {
+                                uint16_t nw = 0;
+                                if (eval_one(work[k], side, false, layer, nw)) u.push_back({work[k], nw});
+                            }
+                        }
+                    });
+                    for (int t = 0; t < threads; ++t) {
+                        for (const auto& u : ups[t]) {
+                            if (u.word == 0xFFFFu) { maxDistance = kDtmPly + 1; return; }
+                            dtmPlanes[side][u.idx] = u.word;
+                            const unsigned nd = unsigned(u.word & kDtmPly);
+                            if (nd > maxDistance) maxDistance = nd;
+                            changed.push_back(u.idx);
+                            record_refined_loss(nd, u.idx);
+                        }
+                    }
+                    return;
+                }
+                for (const auto i : work) {
+                    uint16_t nw = 0;
+                    if (!eval_one(i, side, win, layer, nw)) continue;
+                    if (nw == 0xFFFFu) { maxDistance = kDtmPly + 1; return; }
+                    dtmPlanes[side][i] = nw;
+                    const unsigned nd = unsigned(nw & kDtmPly);
+                    if (nd > maxDistance) maxDistance = nd;
+                    changed.push_back(i);
+                    if (!win) record_refined_loss(nd, i);
+                }
+            };
+
+            if (!cached[layer] && layerCount[layer] >= refineDenseCut) {
+                // Dense layer: parallel linear scan of dtmPlanes[loser] (zero bucket memory!).
+                changed.clear();
+                struct Up { Index idx; uint16_t word; };
+                std::vector<std::vector<Up>> ups(threads);
+                std::atomic<uint64_t> next{0};
+                const uint16_t* arr = dtmPlanes[loser];
+                parallel_workers(threads, [&](int tid) {
+                    auto& u = ups[tid];
+                    constexpr uint64_t batch = 4096;
+                    for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                        const uint64_t stop = std::min(count, start + batch);
+                        for (uint64_t i = start; i < stop; ++i) {
+                            const uint16_t code = arr[i];
+                            if (!relevant(code, false) || unsigned(code & kDtmPly) != layer) continue;
+                            uint16_t nw = 0;
+                            if (eval_one((Index)i, loser, false, layer, nw)) u.push_back({(Index)i, nw});
+                        }
+                    }
+                });
+                for (int t = 0; t < threads; ++t) {
+                    for (const auto& u : ups[t]) {
+                        if (u.word == 0xFFFFu) { maxDistance = kDtmPly + 1; break; }
+                        dtmPlanes[loser][u.idx] = u.word;
+                        const unsigned nd = unsigned(u.word & kDtmPly);
+                        if (nd > maxDistance) maxDistance = nd;
+                        changed.push_back(u.idx);
+                        record_refined_loss(nd, u.idx);
+                    }
+                    if (maxDistance > kDtmPly) break;
+                }
+            } else {
+                if (!cached[layer]) {
+                    // Single parallel scan to populate a bounded window of upcoming sparse layers!
+                    std::vector<uint8_t> wantFill(kDtmPly + 1, 0);
+                    uint64_t acc = 0;
+                    for (unsigned d = layer; d <= maxDistance && d <= kDtmPly; ++d) {
+                        if (cached[d] || layerCount[d] == 0 || layerCount[d] >= refineDenseCut) continue;
+                        if (d > layer && acc + layerCount[d] > refineWindowCap) break;
+                        wantFill[d] = 1;
+                        acc += layerCount[d];
+                        sparseBuckets[d].reserve((size_t)layerCount[d]);
+                    }
+                    struct LocFill {
+                        std::vector<std::vector<Index>> b;
+                        LocFill() : b(kDtmPly + 1) {}
+                    };
+                    std::vector<LocFill> fills(threads);
+                    std::atomic<uint64_t> next{0};
+                    const uint16_t* arr = dtmPlanes[loser];
+                    parallel_workers(threads, [&](int tid) {
+                        auto& fb = fills[tid].b;
+                        constexpr uint64_t batch = 8192;
+                        for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                            const uint64_t stop = std::min(count, start + batch);
+                            for (uint64_t i = start; i < stop; ++i) {
+                                const uint16_t code = arr[i];
+                                if (!relevant(code, false)) continue;
+                                const unsigned d = unsigned(code & kDtmPly);
+                                if (d <= kDtmPly && wantFill[d]) fb[d].push_back((Index)i);
+                            }
+                        }
+                    });
+                    for (unsigned d = layer; d <= kDtmPly; ++d) {
+                        if (!wantFill[d]) continue;
+                        for (int t = 0; t < threads; ++t) {
+                            if (!fills[t].b[d].empty())
+                                sparseBuckets[d].insert(sparseBuckets[d].end(),
+                                                        fills[t].b[d].begin(), fills[t].b[d].end());
+                        }
+                        cached[d] = true;
+                    }
+                }
+                auto& bucket = sparseBuckets[layer];
+                std::sort(bucket.begin(), bucket.end());
+                bucket.erase(std::unique(bucket.begin(), bucket.end()), bucket.end());
+                eval(bucket, loser, false);
+                std::vector<Index>().swap(bucket);
+                cached[layer] = false;
+            }
+
+            while (!changed.empty() && maxDistance <= kDtmPly) {
+                propagate(changed, winner, true, layer, pending);
+                eval(pending, winner, true);
+                if (changed.empty() || maxDistance > kDtmPly) break;
+                propagate(changed, loser, false, layer, pending);
+                eval(pending, loser, false);
+            }
+            if (maxDistance > kDtmPly) return false;
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Parallel DTC & DTM statistics + 2-bit WDL derivation
+// Handles symmetric single-stream by deriving stream 1 stats via flip_index().
+// ---------------------------------------------------------------------------
+void compute_dtc_stats_and_wdl(const RetroLayout& layout,
+                               const LargeBuf<uint8_t> (&valid)[2],
+                               const LargeBuf<uint16_t> (&dtc)[2],
+                               LargeBuf<uint8_t> (&wdl)[2],
+                               bool repRules, uint8_t dtcLoop, bool dtcExpand127,
+                               int threads, StatBlock& st) {
+    const uint64_t count = layout.count;
+    const bool sym = layout.symmetric;
+    const uint16_t distMask = dtcExpand127 ? 0x1FFu : (repRules ? 0x3FFu : 0x7FFu);
+    const size_t wdlBytes = (size_t)((count + 3) / 4);
+    const unsigned wdlStreams = sym ? 1u : 2u;
+    for (unsigned s = 0; s < wdlStreams; ++s) wdl[s].allocate(wdlBytes, true);
+
+    st = {};
+    for (int s = 0; s < 2; ++s) {
+        struct Partial {
+            uint64_t lw = 0, norm = 0, zero = 0, inv = 0;
+            uint16_t maxD = 0;
+            uint64_t maxIdx = 0;
+        };
+        std::vector<Partial> parts(threads);
+        // 4096-aligned chunks guarantee non-overlapping packed WDL bytes across workers.
+        const uint64_t nChunks = (count + 4095) / 4096;
+        std::atomic<uint64_t> next{0};
+        const bool deriveFromFlip = sym && s == 1;
+        parallel_workers(threads, [&](int tid) {
+            auto& P = parts[tid];
+            const uint8_t* vArr = valid[deriveFromFlip ? 0 : s].data();
+            const uint16_t* dArr = dtc[deriveFromFlip ? 0 : s].data();
+            uint8_t* wArr = deriveFromFlip ? nullptr : wdl[s].data();
+            for (uint64_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < nChunks;) {
+                const uint64_t lo = c * 4096;
+                const uint64_t hi = std::min(count, lo + 4096);
+                for (uint64_t i = lo; i < hi; ++i) {
+                    const uint64_t srcIdx = deriveFromFlip ? layout.flip_index(i) : i;
+                    uint8_t w = 0;
+                    if (!bm_get(vArr, srcIdx)) {
+                        ++P.inv;
+                    } else {
+                        const uint16_t d = (uint16_t)(dArr[srcIdx] & distMask);
+                        if (d && !(d & 1u)) {
+                            w = 2;
+                            ++P.lw;
+                            if (d > P.maxD || (d == P.maxD && i < P.maxIdx)) { P.maxD = d; P.maxIdx = i; }
+                        } else if (d) {
+                            w = 1;
+                            ++P.norm;
+                        } else {
+                            ++P.zero;
+                        }
+                    }
+                    if (wArr && w) wArr[i >> 2] |= (uint8_t)(w << ((i & 3) * 2));
+                }
+            }
+        });
+        uint16_t maxD = 0;
+        uint64_t maxIdx = 0;
+        for (const auto& P : parts) {
+            st.longwinCount[s] += P.lw;
+            st.normalCount[s] += P.norm;
+            st.zeroCount[s] += P.zero;
+            st.invalidCount[s] += P.inv;
+            if (P.maxD > maxD || (P.maxD == maxD && P.maxD > 0 && P.maxIdx < maxIdx)) {
+                maxD = P.maxD; maxIdx = P.maxIdx;
+            }
+        }
+        st.maxDistance[s] = (uint16_t)(maxD && !(sym && s == 1) ? maxD - 1 : maxD);
+        st.maxIdx[s] = maxIdx;
+        if (maxD && !(sym && s == 1)) {
+            RetroLayout::Position p;
+            layout.decode<false>(maxIdx, p);
+            st.text[s] = format_info_board_text(p.board, s);
+        }
+    }
+    st.sideFlag[0] = st.sideFlag[1] = dtcLoop;
+}
+
+void compute_dtc_stats_from_sentinel(const RetroLayout& layout,
+                                     const LargeBuf<uint16_t> (&dtc)[2],
+                                     int threads, StatBlock& st) {
+    const uint64_t count = layout.count;
+    const bool sym = layout.symmetric;
+    st = {};
+    for (int s = 0; s < 2; ++s) {
+        struct Partial {
+            uint64_t lw = 0, norm = 0, zero = 0, inv = 0;
+            uint16_t maxD = 0;
+            uint64_t maxIdx = 0;
+        };
+        std::vector<Partial> parts(threads);
+        const uint64_t nChunks = (count + 4095) / 4096;
+        std::atomic<uint64_t> next{0};
+        const bool deriveFromFlip = sym && s == 1;
+        const uint16_t* dArr = dtc[deriveFromFlip ? 0 : s].data();
+        parallel_workers(threads, [&](int tid) {
+            auto& P = parts[tid];
+            for (uint64_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < nChunks;) {
+                const uint64_t lo = c * 4096;
+                const uint64_t hi = std::min(count, lo + 4096);
+                for (uint64_t i = lo; i < hi; ++i) {
+                    const uint64_t srcIdx = deriveFromFlip ? layout.flip_index(i) : i;
+                    const uint16_t raw = dArr[srcIdx];
+                    if (raw == 0xFFFFu) {
+                        ++P.inv;
+                    } else if (raw == 0u) {
+                        ++P.zero;
+                    } else if (!(raw & 1u)) {
+                        ++P.lw;
+                        if (raw > P.maxD || (raw == P.maxD && i < P.maxIdx)) { P.maxD = raw; P.maxIdx = i; }
+                    } else {
+                        ++P.norm;
+                    }
+                }
+            }
+        });
+        uint16_t maxD = 0;
+        uint64_t maxIdx = 0;
+        for (const auto& P : parts) {
+            st.longwinCount[s] += P.lw;
+            st.normalCount[s] += P.norm;
+            st.zeroCount[s] += P.zero;
+            st.invalidCount[s] += P.inv;
+            if (P.maxD > maxD || (P.maxD == maxD && P.maxD > 0 && P.maxIdx < maxIdx)) {
+                maxD = P.maxD; maxIdx = P.maxIdx;
+            }
+        }
+        st.maxDistance[s] = (uint16_t)(maxD && !(sym && s == 1) ? maxD - 1 : maxD);
+        st.maxIdx[s] = maxIdx;
+        if (maxD && !(sym && s == 1)) {
+            RetroLayout::Position p;
+            layout.decode<false>(maxIdx, p);
+            st.text[s] = format_info_board_text(p.board, s);
+        }
+    }
+    st.sideFlag[0] = st.sideFlag[1] = 0;
+}
+
+void compute_dtm_stats(const RetroLayout& layout,
+                       const LargeBuf<uint8_t> (&valid)[2],
+                       const LargeBuf<uint16_t> (&dtm)[2],
+                       int threads, StatBlock& st) {
+    const uint64_t count = layout.count;
+    const bool sym = layout.symmetric;
+    st = {};
+    for (int s = 0; s < 2; ++s) {
+        struct Partial {
+            uint64_t lw = 0, norm = 0, zero = 0, inv = 0;
+            uint16_t maxD = 0;
+            uint64_t maxIdx = 0;
+        };
+        std::vector<Partial> parts(threads);
+        const uint64_t nChunks = (count + 4095) / 4096;
+        std::atomic<uint64_t> next{0};
+        const bool deriveFromFlip = sym && s == 1;
+        parallel_workers(threads, [&](int tid) {
+            auto& P = parts[tid];
+            const uint8_t* vArr = valid[deriveFromFlip ? 0 : s].data();
+            const uint16_t* dArr = dtm[deriveFromFlip ? 0 : s].data();
+            for (uint64_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < nChunks;) {
+                const uint64_t lo = c * 4096;
+                const uint64_t hi = std::min(count, lo + 4096);
+                for (uint64_t i = lo; i < hi; ++i) {
+                    const uint64_t srcIdx = deriveFromFlip ? layout.flip_index(i) : i;
+                    if (!bm_get(vArr, srcIdx)) { ++P.inv; continue; }
+                    const uint16_t cval = dArr[srcIdx];
+                    if (cval == 0) { ++P.zero; continue; }
+                    const uint16_t d = (uint16_t)(cval & 0x7FFu);
+                    if (cval & 0x800u) {
+                        ++P.lw;
+                        if (d > P.maxD || (d == P.maxD && i < P.maxIdx)) { P.maxD = d; P.maxIdx = i; }
+                    } else {
+                        ++P.norm;
+                    }
+                }
+            }
+        });
+        uint16_t maxD = 0;
+        uint64_t maxIdx = 0;
+        for (const auto& P : parts) {
+            st.longwinCount[s] += P.lw;
+            st.normalCount[s] += P.norm;
+            st.zeroCount[s] += P.zero;
+            st.invalidCount[s] += P.inv;
+            if (P.maxD > maxD || (P.maxD == maxD && P.maxD > 0 && P.maxIdx < maxIdx)) {
+                maxD = P.maxD; maxIdx = P.maxIdx;
+            }
+        }
+        st.maxDistance[s] = maxD;
+        st.maxIdx[s] = maxIdx;
+        if (maxD) {
+            RetroLayout::Position p;
+            layout.decode<false>(maxIdx, p);
+            st.text[s] = format_info_board_text(p.board, s);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backend A driver: Compact in-memory solver + streaming container writer
+// ---------------------------------------------------------------------------
+template<class Index, bool SingleStream>
+bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
+                   const GenConfig& genCfg, DepStore& deps, int parentRefs,
+                   uint64_t solveBudgetBytes,
+                   bool keepWdl, std::vector<uint8_t> (&wdlOut)[2],
+                   std::string& errOut) {
+    constexpr int kStreams = SingleStream ? 1 : 2;
+    const uint64_t count = cfg.logicalEntryCount;
+    const bool sym = SingleStream;
+    const unsigned streamCount = sym ? 1u : 2u;
+    const std::string name = material_name(sig);
+    const int threads = (int)std::min<uint64_t>(std::max(1, genCfg.threads), (count + 1023) / 1024);
+    const bool repRules = has_repetition_rules_sig(sig);
+    const bool needDtm = genCfg.want_dtm() || (parentRefs > 0);
+    const uint64_t totalHashBytes = genCfg.hashMB * (1024ull * 1024ull);
+
+    RetroLayout layout(cfg, sym);
+    CaptureTarget capTargets[16];
+    build_capture_targets(sig, deps, threads, capTargets);
+
+    auto fast_capture = [&](uint8_t piece, int childStream,
+                            const RetroLayout::Position& pos, int from, int to) -> uint16_t {
+        const auto& ct = capTargets[piece];
+        if (ct.isKing) return 1;
+        if (!ct.dep) return 0xFFFFu;
+        return deps.probe_capture(*ct.dep, childStream, ct.flipped, layout, pos, from, to);
+    };
+    auto board_capture = [&](uint8_t piece, int childStream, const Board& childBoard) -> uint16_t {
+        const auto& ct = capTargets[piece];
+        if (ct.isKing) return 1;
+        if (!ct.dep) return 0xFFFFu;
+        return deps.probe_board(*ct.dep, childStream, ct.flipped, childBoard);
+    };
+
+    const size_t bmBytes = (size_t)((count + 7) / 8);
+    LargeBuf<uint8_t> valid[2];
+    if (repRules) {
+        for (int s = 0; s < kStreams; ++s) {
+            if (!valid[s].allocate(bmBytes, true)) { errOut = "OOM valid"; return false; }
+        }
+    }
+
+    const bool useBatchCap = has_disk_capture_target(capTargets);
+    // Dual-seeding keeps dtmInit (2*s*N) + quietInit (1*s*N) alongside DTC code_ (2*s*N)
+    // = 5*s*N (+ ~0.5*s*N bucket headroom -> 5.5*s*N). Only enable when DTM is actually
+    // needed AND the per-table solve budget (after DepStore reserve) comfortably covers it!
+    const uint64_t dualSeedNeed = (count <= UINT64_MAX / (uint64_t(kStreams) * 11ull))
+        ? ((count * uint64_t(kStreams) * 11ull + 1ull) / 2ull)
+        : UINT64_MAX;
+    const uint64_t effSolveBudget = solveBudgetBytes ? solveBudgetBytes : totalHashBytes;
+    bool dualSeed = needDtm && !repRules && !useBatchCap && (dualSeedNeed <= effSolveBudget);
+
+    LargeBuf<uint16_t> dtmInit[2];
+    LargeBuf<uint8_t> quietInit[2];
+    if (dualSeed) {
+        bool allocOk = true;
+        for (int s = 0; s < kStreams; ++s) {
+            if (!dtmInit[s].allocate((size_t)count, false) ||
+                !quietInit[s].allocate((size_t)count, false)) {
+                allocOk = false;
+                break;
+            }
+        }
+        if (!allocOk) {
+            dualSeed = false;
+            dtmInit[0].reset(); dtmInit[1].reset();
+            quietInit[0].reset(); quietInit[1].reset();
+        }
+    }
+
+    auto seed_pass = [&](CompactBuckets<Index, SingleStream>& buckets, bool forDtm, bool saveDtmInit, bool buildValid) -> bool {
+        const auto& g = retro_geo();
+        std::atomic<bool> overflow{false};
+        const bool canOdometer = (layout.activeCount >= 2 && layout.group[layout.activeGroups[0]].stride == 1);
+
+        if (useBatchCap && !saveDtmInit) {
+            // Batched sorted capture probing for disk-backed LZ4 dependencies:
+            // collects capture queries in 65536-position macro-batches, resolves
+            // them in sorted block order via DepStore::probe_batch() (~100% cache hit!).
+            constexpr uint64_t kMacro = 65536;
+            std::vector<BatchCaptureResolver::SlotSummary> slots(size_t(kMacro) * kStreams);
+            std::vector<BatchCaptureResolver> resolvers(threads);
+
+            for (uint64_t macroLo = 0; macroLo < count; macroLo += kMacro) {
+                const uint64_t macroHi = std::min(count, macroLo + kMacro);
+                const uint64_t macroLen = macroHi - macroLo;
+                std::atomic<uint64_t> next{0};
+                parallel_workers(threads, [&](int tid) {
+                    auto& res = resolvers[tid];
+                    res.clear();
+                    auto eval_batch_pos = [&](uint64_t rel, uint64_t i, const RetroLayout::Position& p) {
+                        const auto& b = p.board;
+                        const bool face =
+                            (g.routes[b.kingPos[0]][b.kingPos[1]].flags & RetroGeometry::File) &&
+                            !p.occupied.intersects(g.routes[b.kingPos[0]][b.kingPos[1]].between);
+                        for (int s = 0; s < kStreams; ++s) {
+                            const uint32_t slotId = (uint32_t)(rel * kStreams + s);
+                            auto& ss = slots[slotId];
+                            ss = {};
+                            if (face || layout.in_check(p, p.occupied, s ^ 1, b.kingPos[s ^ 1])) {
+                                ss.invalid = 1;
+                                continue;
+                            }
+                            if (buildValid) bm_set(valid[s].data(), i);
+                            layout.for_each_legal_move(
+                                p, s,
+                                [&](uint8_t cap, int from, int to) {
+                                    const auto& ct = capTargets[cap];
+                                    if (ct.isKing) {
+                                        const uint16_t d = 2u;
+                                        if (!ss.shortest || d < ss.shortest) ss.shortest = d;
+                                    } else if (!ct.dep) {
+                                        ss.blocked = 1;
+                                    } else if (ct.dep->inRam) {
+                                        const uint16_t code = deps.probe_capture(*ct.dep, s ^ 1, ct.flipped, layout, p, from, to);
+                                        if (code == 0 || code == kBlocked) ss.blocked = 1;
+                                        else if (code & kWin) {
+                                            if (forDtm) ss.longest = std::max(ss.longest, uint16_t(code & kDistance));
+                                        } else {
+                                            const uint16_t d = forDtm ? (uint16_t)((code & kDistance) + 1) : 2u;
+                                            if (!ss.shortest || d < ss.shortest) ss.shortest = d;
+                                        }
+                                    } else {
+                                        const bool finalFlip = ct.flipped ^ (ct.dep->symmetric && (((s ^ 1) ^ (ct.flipped ? 1 : 0)) == 1));
+                                        const int finalStream = ct.dep->symmetric ? 0 : ((s ^ 1) ^ (ct.flipped ? 1 : 0));
+                                        uint64_t cidx = 0;
+                                        if (layout.capture_child_index(p, from, to, ct.dep->cfg, finalFlip, cidx)) {
+                                            res.queues[cap][finalStream].push_back({slotId, cidx});
+                                        } else ss.blocked = 1;
+                                    }
+                                },
+                                [&](uint8_t grp, uint8_t slot, int, int to) {
+                                    const auto& gr = layout.group[grp];
+                                    if (gr.moves[(size_t(p.rank[grp]) * gr.pieceCount + slot) * 90 + to] == kNoRank)
+                                        ss.blocked = 1;
+                                    else ++ss.quiet;
+                                });
+                        }
+                    };
+                    auto mark_batch_invalid = [&](uint64_t rel) {
+                        for (int s = 0; s < kStreams; ++s) {
+                            auto& ss = slots[(size_t)(rel * kStreams + s)];
+                            ss = {};
+                            ss.invalid = 1;
+                        }
+                    };
+
+                    constexpr uint64_t chunk = 1024;
+                    for (uint64_t relLo; (relLo = next.fetch_add(chunk, std::memory_order_relaxed)) < macroLen;) {
+                        const uint64_t relHi = std::min(macroLen, relLo + chunk);
+                        if (canOdometer) {
+                            const uint8_t g0 = layout.activeGroups[0];
+                            const auto& gr0 = layout.group[g0];
+                            const uint64_t r0Radix = gr0.radix;
+                            const uint8_t n0 = gr0.pieceCount;
+                            uint64_t rel = relLo;
+                            while (rel < relHi) {
+                                uint64_t r0Start = 0;
+                                const uint64_t outerIdx = gr0.radixDiv.divmod(macroLo + rel, r0Start);
+                                const uint64_t runLen = std::min<uint64_t>(r0Radix - r0Start, relHi - rel);
+                                RetroLayout::Position p;
+                                if (!layout.decode_outer<true>(outerIdx, p)) {
+                                    for (uint64_t u = 0; u < runLen; ++u) mark_batch_invalid(rel + u);
+                                    rel += runLen;
+                                    continue;
+                                }
+                                const Squares outerOcc = p.occupied;
+                                const int8_t outerK0 = p.board.kingPos[0], outerK1 = p.board.kingPos[1];
+                                const uint8_t outerAtk0 = p.attackCount[0], outerAtk1 = p.attackCount[1];
+                                for (uint64_t u = 0; u < runLen; ++u, ++rel) {
+                                    const uint16_t r0 = (uint16_t)(r0Start + u);
+                                    const uint8_t* sqs0 = gr0.sqs[r0].sq;
+                                    bool collide = false;
+                                    for (uint8_t k = 0; k < n0; ++k) {
+                                        if (p.board.sq[sqs0[k]]) { collide = true; break; }
+                                    }
+                                    if (collide) { mark_batch_invalid(rel); continue; }
+                                    p.rank[g0] = r0;
+                                    for (uint8_t k = 0; k < n0; ++k) {
+                                        const uint8_t sq = sqs0[k], code = gr0.pieceType[k];
+                                        p.board.sq[sq] = code;
+                                        p.occupied.toggle(sq);
+                                        const uint8_t t = piece_type(code);
+                                        const int side = side_of(code);
+                                        if (t == QK) p.board.kingPos[side] = (int8_t)sq;
+                                        else if (t <= QC || t == QP) p.attackers[side][p.attackCount[side]++] = sq;
+                                    }
+                                    eval_batch_pos(rel, macroLo + rel, p);
+                                    for (uint8_t k = 0; k < n0; ++k) p.board.sq[sqs0[k]] = 0;
+                                    p.occupied = outerOcc;
+                                    p.board.kingPos[0] = outerK0; p.board.kingPos[1] = outerK1;
+                                    p.attackCount[0] = outerAtk0; p.attackCount[1] = outerAtk1;
+                                }
+                            }
+                        } else {
+                            for (uint64_t rel = relLo; rel < relHi; ++rel) {
+                                const uint64_t i = macroLo + rel;
+                                RetroLayout::Position p;
+                                if (!layout.decode<true>(i, p)) { mark_batch_invalid(rel); continue; }
+                                eval_batch_pos(rel, i, p);
+                            }
+                        }
+                    }
+                });
+                // Merge per-thread query queues and resolve in sorted block order!
+                BatchCaptureResolver merged;
+                for (int t = 0; t < threads; ++t) {
+                    for (int pc = 0; pc < 16; ++pc)
+                        for (int st = 0; st < 2; ++st)
+                            if (!resolvers[t].queues[pc][st].empty())
+                                merged.queues[pc][st].insert(merged.queues[pc][st].end(),
+                                                             resolvers[t].queues[pc][st].begin(),
+                                                             resolvers[t].queues[pc][st].end());
+                }
+                merged.resolve(capTargets, deps, forDtm, slots.data());
+
+                // Emit resolved seeds into CompactBuckets
+                std::atomic<uint64_t> nextEmit{0};
+                parallel_workers(threads, [&](int tid) {
+                    constexpr uint64_t chunk = 4096;
+                    for (uint64_t relLo; (relLo = nextEmit.fetch_add(chunk, std::memory_order_relaxed)) < macroLen;) {
+                        const uint64_t relHi = std::min(macroLen, relLo + chunk);
+                        for (uint64_t rel = relLo; rel < relHi; ++rel) {
+                            const Index i = (Index)(macroLo + rel);
+                            for (int s = 0; s < kStreams; ++s) {
+                                const auto& ss = slots[(size_t)(rel * kStreams + s)];
+                                if (ss.invalid) { buckets.seed(tid, s, i, (uint16_t)kInvalid, 0xFFu); continue; }
+                                RetroSeed rs;
+                                rs.quiet = ss.quiet; rs.shortest = ss.shortest;
+                                rs.longest = ss.longest; rs.blocked = ss.blocked != 0;
+                                if (!repRules && (rs.shortest > kDistance || (!rs.quiet && rs.longest == kDistance))) {
+                                    overflow.store(true, std::memory_order_relaxed);
+                                    rs.blocked = true; rs.shortest = 0;
+                                }
+                                buckets.seed(tid, s, i, rs.code(forDtm), rs.deg());
+                            }
+                        }
+                    }
+                });
+            }
+            return !overflow.load(std::memory_order_relaxed);
+        }
+
+        std::atomic<uint64_t> next{0};
+        parallel_workers(threads, [&](int tid) {
+            auto mark_invalid = [&](Index i) {
+                for (int s = 0; s < kStreams; ++s) {
+                    buckets.seed(tid, s, i, (uint16_t)kInvalid, 0xFFu);
+                    if (saveDtmInit) { dtmInit[s][i] = (uint16_t)kInvalid; quietInit[s][i] = 0xFFu; }
+                }
+            };
+            auto eval_pos = [&](Index i, const RetroLayout::Position& p) {
+                const auto& b = p.board;
+                const bool face =
+                    (g.routes[b.kingPos[0]][b.kingPos[1]].flags & RetroGeometry::File) &&
+                    !p.occupied.intersects(g.routes[b.kingPos[0]][b.kingPos[1]].between);
+                for (int s = 0; s < kStreams; ++s) {
+                    if (face || layout.in_check(p, p.occupied, s ^ 1, b.kingPos[s ^ 1])) {
+                        buckets.seed(tid, s, i, (uint16_t)kInvalid, 0xFFu);
+                        if (saveDtmInit) { dtmInit[s][i] = (uint16_t)kInvalid; quietInit[s][i] = 0xFFu; }
+                        continue;
+                    }
+                    if (buildValid) bm_set(valid[s].data(), i);
+                    RetroSeed seed;
+                    layout.for_each_legal_move(
+                        p, s,
+                        [&](uint8_t cap, int from, int to) {
+                            const uint16_t code = fast_capture(cap, s ^ 1, p, from, to);
+                            if (code == 0 || code == kBlocked) seed.blocked = true;
+                            else if (code & kWin) seed.longest = std::max(seed.longest, uint16_t(code & kDistance));
+                            else {
+                                const uint16_t d = (uint16_t)((code & kDistance) + 1);
+                                if (!seed.shortest || d < seed.shortest) seed.shortest = d;
+                            }
+                        },
+                        [&](uint8_t grp, uint8_t slot, int, int to) {
+                            const auto& gr = layout.group[grp];
+                            if (gr.moves[(size_t(p.rank[grp]) * gr.pieceCount + slot) * 90 + to] == kNoRank)
+                                seed.blocked = true;
+                            else ++seed.quiet;
+                        });
+                    if (!repRules && (seed.shortest > kDistance || (!seed.quiet && seed.longest == kDistance))) {
+                        overflow.store(true, std::memory_order_relaxed);
+                        seed.blocked = true;
+                        seed.shortest = 0;
+                    }
+                    buckets.seed(tid, s, i, seed.code(forDtm), seed.deg());
+                    if (saveDtmInit) {
+                        dtmInit[s][i] = seed.code(true);
+                        quietInit[s][i] = seed.deg();
+                    }
+                }
+            };
+
+            constexpr uint64_t batch = 1024; // aligned to 8 for valid bitmap ownership
+            for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                const uint64_t stop = std::min(count, start + batch);
+                if (canOdometer) {
+                    const uint8_t g0 = layout.activeGroups[0];
+                    const auto& gr0 = layout.group[g0];
+                    const uint64_t r0Radix = gr0.radix;
+                    const uint8_t n0 = gr0.pieceCount;
+                    uint64_t curIdx = start;
+                    while (curIdx < stop) {
+                        uint64_t r0Start = 0;
+                        const uint64_t outerIdx = gr0.radixDiv.divmod(curIdx, r0Start);
+                        const uint64_t runLen = std::min<uint64_t>(r0Radix - r0Start, stop - curIdx);
+                        RetroLayout::Position p;
+                        if (!layout.decode_outer<true>(outerIdx, p)) {
+                            for (uint64_t u = 0; u < runLen; ++u) mark_invalid((Index)(curIdx + u));
+                            curIdx += runLen;
+                            continue;
+                        }
+                        const Squares outerOcc = p.occupied;
+                        const int8_t outerK0 = p.board.kingPos[0], outerK1 = p.board.kingPos[1];
+                        const uint8_t outerAtk0 = p.attackCount[0], outerAtk1 = p.attackCount[1];
+                        for (uint64_t u = 0; u < runLen; ++u, ++curIdx) {
+                            const uint16_t r0 = (uint16_t)(r0Start + u);
+                            const uint8_t* sqs0 = gr0.sqs[r0].sq;
+                            bool collide = false;
+                            for (uint8_t k = 0; k < n0; ++k) {
+                                if (p.board.sq[sqs0[k]]) { collide = true; break; }
+                            }
+                            if (collide) { mark_invalid((Index)curIdx); continue; }
+                            p.rank[g0] = r0;
+                            for (uint8_t k = 0; k < n0; ++k) {
+                                const uint8_t sq = sqs0[k], code = gr0.pieceType[k];
+                                p.board.sq[sq] = code;
+                                p.occupied.toggle(sq);
+                                const uint8_t t = piece_type(code);
+                                const int side = side_of(code);
+                                if (t == QK) p.board.kingPos[side] = (int8_t)sq;
+                                else if (t <= QC || t == QP) p.attackers[side][p.attackCount[side]++] = sq;
+                            }
+                            eval_pos((Index)curIdx, p);
+                            for (uint8_t k = 0; k < n0; ++k) p.board.sq[sqs0[k]] = 0;
+                            p.occupied = outerOcc;
+                            p.board.kingPos[0] = outerK0; p.board.kingPos[1] = outerK1;
+                            p.attackCount[0] = outerAtk0; p.attackCount[1] = outerAtk1;
+                        }
+                    }
+                } else {
+                    for (uint64_t curIdx = start; curIdx < stop; ++curIdx) {
+                        RetroLayout::Position p;
+                        if (!layout.decode<true>((Index)curIdx, p)) { mark_invalid((Index)curIdx); continue; }
+                        eval_pos((Index)curIdx, p);
+                    }
+                }
+            }
+        });
+        return !overflow.load(std::memory_order_relaxed);
+    };
+
+    // ---- Phase A1: DTC ----
+    LargeBuf<uint16_t> dtc[2];
+    uint8_t dtcLoop = 0;
+    bool dtcExpand127 = false;
+    {
+        CompactBuckets<Index, SingleStream> dtcBuckets(count, threads, true, /*embedDegInCode=*/true);
+        if (!seed_pass(dtcBuckets, false, dualSeed, /*buildValid=*/repRules)) {
+            errOut = "retrograde distance overflow (2047-ply table limit)";
+            return false;
+        }
+        prof_mark("retro:seed");
+
+        if (!repRules) {
+            if (!dtcBuckets.solve(layout, dtc, false, nullptr, nullptr, /*keepInvalidSentinel=*/true)) {
+                errOut = "retrograde distance overflow (2047-ply table limit)";
+                return false;
+            }
+            prof_mark("retro:dtc");
+        } else {
+            LargeBuf<uint8_t> unresolved[2];
+            uint32_t maxDirectDtc = 0;
+            if (!dtcBuckets.solve(layout, dtc, false, &unresolved, &maxDirectDtc)) {
+                errOut = "retrograde distance overflow (2047-ply table limit)";
+                return false;
+            }
+            prof_mark("retro:dtc-dir");
+            adjudicate_dtc_impl<Index, SingleStream>(layout, dtc, unresolved, maxDirectDtc,
+                                                     threads, dtcLoop, dtcExpand127);
+            prof_mark("retro:dtc-adj");
+        }
+    } // dtcBuckets fully freed here!
+
+    // ---- Phase A2: DTC stats, WDL, write .lzw & .lzdtc, then FREE dtc! ----
+    StatBlock dtcStat;
+    LargeBuf<uint8_t> wdl[2];
+    if (repRules) {
+        compute_dtc_stats_and_wdl(layout, valid, dtc, wdl, repRules, dtcLoop, dtcExpand127, threads, dtcStat);
+    } else {
+        // Non-rep path: derive DTC stats directly from 0xFFFF sentinel (ZERO valid[] / wdl[] RAM!).
+        compute_dtc_stats_from_sentinel(layout, dtc, threads, dtcStat);
+    }
+    prof_mark("dtc:stats");
+
+    const uint32_t auxKey = material_aux(sig);
+    const std::vector<size_t> wdlStrides = compute_wdl_byte_strides(cfg);
+    const std::vector<size_t> u16Strides = genCfg.packInvalidDist ? compute_u16_strides(cfg) : std::vector<size_t>{};
+    auto make_valid_producer = [&]() -> ValidBitsProducer {
+        if (!genCfg.packInvalidDist) return nullptr;
+        return [&](unsigned s, uint32_t b, uint8_t* validDst, size_t nEntries) {
+            constexpr uint64_t kWordsPerBlk = 0x100000 / sizeof(uint16_t); // 524,288 (exact 65,536 bytes!)
+            const uint64_t vByteOff = (uint64_t(b) * kWordsPerBlk) >> 3;
+            const size_t vBytes = (nEntries + 7) / 8;
+            std::memcpy(validDst, valid[s].data() + vByteOff, vBytes);
+        };
+    };
+    auto make_sentinel_valid_producer = [&](const LargeBuf<uint16_t> (&plane)[2]) -> ValidBitsProducer {
+        if (!genCfg.packInvalidDist) return nullptr;
+        return [&plane](unsigned s, uint32_t b, uint8_t* validDst, size_t nEntries) {
+            constexpr uint64_t kWordsPerBlk = 0x100000 / sizeof(uint16_t);
+            const uint16_t* src = plane[s].data() + uint64_t(b) * kWordsPerBlk;
+            const size_t vBytes = (nEntries + 7) / 8;
+            std::memset(validDst, 0, vBytes);
+            for (size_t k = 0; k < nEntries; ++k) {
+                if (src[k] != 0xFFFFu) validDst[k >> 3] |= (uint8_t)(1u << (k & 7u));
+            }
+        };
+    };
+
+    {
+        bool wdlEmpty[2] = {true, true};
+        int8_t wdlConst[2] = {0, 0};
+        for (unsigned s = 0; s < streamCount; ++s) {
+            wdlConst[s] = wdl_constant_from_stats(dtcStat, s);
+            wdlEmpty[s] = (wdlConst[s] >= 0);
+        }
+        constexpr size_t kLzwBlock = 0x10000;
+        BlockProducer lzwProd;
+        if (repRules) {
+            lzwProd = [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
+                std::memcpy(dst, wdl[s].data() + uint64_t(b) * kLzwBlock, len);
+                mark_wdl_block_dontcare(dst, len, valid[s].data(),
+                                        uint64_t(b) * kLzwBlock * 4ull, count);
+            };
+        } else {
+            // Stream-pack 2-bit WDL (0b11 = don't-care on 0xFFFF / tail) directly from dtc[s]!
+            lzwProd = [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
+                const uint64_t basePos = uint64_t(b) * kLzwBlock * 4ull;
+                const uint16_t* dArr = dtc[s].data();
+                for (size_t j = 0; j < len; ++j) {
+                    const uint64_t p0 = basePos + uint64_t(j) * 4ull;
+                    uint8_t byte = 0;
+                    for (unsigned lane = 0; lane < 4; ++lane) {
+                        const uint64_t idx = p0 + lane;
+                        uint8_t w = 3u;
+                        if (idx < count) {
+                            const uint16_t v = dArr[idx];
+                            if (v == 0xFFFFu) w = 3u;
+                            else if (v == 0u) w = 0u;
+                            else w = (v & 1u) ? 1u : 2u;
+                        }
+                        byte |= (uint8_t)(w << (lane * 2u));
+                    }
+                    dst[j] = byte;
+                }
+            };
+        }
+        if (!write_lzw_stream(
+                "sjk/" + name + ".lzw", count, streamCount, wdlEmpty,
+                lzwProd, auxKey, genCfg.threads, wdlConst, &wdlStrides)) {
+            errOut = "write .lzw failed";
+            return false;
+        }
+        if (keepWdl) {
+            if (repRules) {
+                for (unsigned s = 0; s < streamCount; ++s)
+                    wdlOut[s].assign(wdl[s].data(), wdl[s].data() + wdl[s].size());
+            } else {
+                const size_t wdlBytes = (size_t)((count + 3) / 4);
+                for (unsigned s = 0; s < streamCount; ++s) {
+                    wdlOut[s].assign(wdlBytes, 0);
+                    const uint16_t* dArr = dtc[s].data();
+                    uint8_t* wArr = wdlOut[s].data();
+                    fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                        for (uint64_t i = lo; i < hi; ++i) {
+                            const uint16_t v = dArr[i];
+                            if (v && v != 0xFFFFu) {
+                                const uint8_t w = (v & 1u) ? 1u : 2u;
+                                wArr[i >> 2] |= (uint8_t)(w << ((i & 3) * 2));
+                            }
+                        }
+                    });
+                }
+            }
+            if (sym) wdlOut[1].clear();
+        }
+        if (!repRules) {
+            wdl[0].reset();
+            wdl[1].reset();
+        }
+    }
+
+    if (genCfg.saveDtc) {
+        bool dtcEmpty[2] = {true, true};
+        for (unsigned s = 0; s < streamCount; ++s) {
+            dtcEmpty[s] = (dtcStat.longwinCount[s] == 0 && dtcStat.normalCount[s] == 0);
+        }
+        const uint64_t liveBytes = deps.ram_used_bytes()
+            + count * sizeof(uint16_t) * kStreams
+            + (dualSeed ? count * 3ull * kStreams : 0ull)
+            + (repRules ? (count + 3) / 4 * kStreams : 0ull)
+            + (valid[0].empty() ? 0ull : bmBytes * kStreams);
+        const uint64_t compBudget = calc_compress_mem_budget(totalHashBytes, liveBytes);
+        constexpr size_t kLzdtBlock = 0x100000;
+        BlockProducer dtcProd;
+        if (repRules) {
+            dtcProd = [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
+                const uint8_t* base = reinterpret_cast<const uint8_t*>(dtc[s].data());
+                std::memcpy(dst, base + uint64_t(b) * kLzdtBlock, len);
+            };
+        } else {
+            dtcProd = [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
+                constexpr uint64_t kWordsPerBlk = kLzdtBlock / sizeof(uint16_t);
+                const uint16_t* src = dtc[s].data() + uint64_t(b) * kWordsPerBlk;
+                uint16_t* out = reinterpret_cast<uint16_t*>(dst);
+                const size_t nWords = len / sizeof(uint16_t);
+                for (size_t k = 0; k < nWords; ++k) {
+                    const uint16_t v = src[k];
+                    out[k] = (v == 0xFFFFu) ? 0u : v;
+                }
+            };
+        }
+        if (!write_lzdt_stream(
+                "cjk/" + name + ".lzdtc", 0xB19122DEu, count, streamCount, dtcEmpty,
+                dtcProd, auxKey, genCfg.threads, dtcExpand127 ? 1 : 0,
+                repRules ? make_valid_producer() : make_sentinel_valid_producer(dtc),
+                genCfg.packInvalidDist ? &u16Strides : nullptr,
+                compBudget)) {
+            errOut = "write .lzdtc failed";
+            return false;
+        }
+        if (!write_file_simple("cjk/" + name + ".info", build_stat_block(dtcStat))) {
+            errOut = "write cjk .info failed: " + name;
+            return false;
+        }
+    }
+    prof_mark("dtc:write");
+    if (const char* dp = std::getenv("XQ_DUMP_DTC")) {
+        if (!repRules) {
+            fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                for (int s2 = 0; s2 < kStreams; ++s2)
+                    for (uint64_t i = lo; i < hi; ++i)
+                        if (dtc[s2][i] == 0xFFFFu) dtc[s2][i] = 0u;
+            });
+        }
+        for (int s2 = 0; s2 < kStreams; ++s2) {
+            const std::string p = std::string(dp) + name + ".d" + (char)('0' + s2);
+            FILE* f = std::fopen(p.c_str(), "wb");
+            if (f) { std::fwrite(dtc[s2].data(), 2, (size_t)count, f); std::fclose(f); }
+        }
+    }
+    // FREE DTC BEFORE DTM STARTS!
+    dtc[0].reset();
+    dtc[1].reset();
+
+    if (!needDtm) {
+        wdl[0].reset(); wdl[1].reset();
+        valid[0].reset(); valid[1].reset();
+        dtmInit[0].reset(); dtmInit[1].reset();
+        quietInit[0].reset(); quietInit[1].reset();
+        return true;
+    }
+
+    // ---- Phase A3: DTM ----
+    LargeBuf<uint16_t> dtm[2];
+    if (!repRules) {
+        if (dualSeed) {
+            // Zero-copy adoption of dtmInit + quietInit into dtmBuckets (no transient +6*N spike!).
+            CompactBuckets<Index, SingleStream> dtmBuckets(count, threads, false, dtmInit, quietInit);
+            dtmBuckets.build_initial_buckets();
+            if (!dtmBuckets.solve(layout, dtm, true, nullptr, nullptr, /*keepInvalidSentinel=*/true)) {
+                errOut = "retrograde distance overflow (2047-ply table limit)";
+                return false;
+            }
+        } else {
+            CompactBuckets<Index, SingleStream> dtmBuckets(count, threads, false);
+            if (!seed_pass(dtmBuckets, true, false, false)) {
+                errOut = "retrograde distance overflow (2047-ply table limit)";
+                return false;
+            }
+            prof_mark("retro:seed-dtm");
+            if (!dtmBuckets.solve(layout, dtm, true, nullptr, nullptr, /*keepInvalidSentinel=*/true)) {
+                errOut = "retrograde distance overflow (2047-ply table limit)";
+                return false;
+            }
+        }
+        prof_mark("retro:dtm");
+    } else {
+        // Fold invalid positions into wdl[s] (code 3) and free valid[0..1] BEFORE allocating dtm[0..1]
+        // when packInvalidDist is off (saves 0.25*N = ~11.8 GiB on KABCCKBPP!).
+        const bool foldedValid = !genCfg.packInvalidDist;
+        if (foldedValid) {
+            for (int s = 0; s < kStreams; ++s) {
+                const uint8_t* vArr = valid[s].data();
+                uint8_t* wArr = wdl[s].data();
+                fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                    for (uint64_t i = lo; i < hi; ++i) {
+                        if (!bm_get(vArr, i)) wArr[i >> 2] |= (uint8_t)(3u << ((i & 3) * 2));
+                    }
+                });
+            }
+            valid[0].reset();
+            valid[1].reset();
+        }
+        for (int s = 0; s < kStreams; ++s) {
+            if (!dtm[s].allocate((size_t)count, true)) { errOut = "OOM dtm"; return false; }
+        }
+        bool seedOk = false;
+        if (foldedValid) {
+            seedOk = seed_repetition_dtm_generic<Index, SingleStream>(
+                layout,
+                [&](int s, uint64_t i) -> bool {
+                    return ((wdl[s][i >> 2] >> ((i & 3) * 2)) & 3u) != 3u;
+                },
+                [&](int s, uint64_t i) -> uint8_t {
+                    return (uint8_t)((wdl[s][i >> 2] >> ((i & 3) * 2)) & 3u);
+                },
+                dtm, genCfg.thinkDoubleChase, fast_capture, threads);
+        } else {
+            seedOk = seed_repetition_dtm_impl<Index, SingleStream>(
+                layout, valid, wdl, dtm, genCfg.thinkDoubleChase, fast_capture, threads);
+        }
+        if (!seedOk) {
+            errOut = "retrograde distance overflow (repetition DTM seed)";
+            return false;
+        }
+        wdl[0].reset(); wdl[1].reset();
+        prof_mark("retro:dtm-seed");
+
+        uint16_t* dtmPtrs[2] = {dtm[0].data(), SingleStream ? nullptr : dtm[1].data()};
+        if (!refine_repetition_dtm_impl<Index, SingleStream>(
+                layout, dtmPtrs, genCfg.thinkDoubleChase, board_capture, threads)) {
+            errOut = "retrograde distance overflow (repetition DTM refine)";
+            return false;
+        }
+        prof_mark("retro:dtm-ref");
+
+        if (!foldedValid) {
+            fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                for (int s = 0; s < kStreams; ++s)
+                    for (uint64_t i = lo; i < hi; ++i)
+                        dtm[s][i] = bm_get(valid[s].data(), i) ? (dtm[s][i] & (kDtmWin | kDtmPly)) : 0u;
+            });
+        }
+    }
+
+    // ---- Phase A4: DTM stats + write .lzdtm ----
+    StatBlock dtmStat;
+    const bool dtmHasSentinel = (!repRules) || (repRules && !genCfg.packInvalidDist);
+    if (dtmHasSentinel) {
+        // Compute DTM stats directly from 0xFFFF illegal markers (zero valid[] needed!).
+        dtmStat = {};
+        for (int s = 0; s < 2; ++s) {
+            struct Partial { uint64_t lw = 0, norm = 0, zero = 0, inv = 0; uint16_t maxD = 0; uint64_t maxIdx = 0; };
+            std::vector<Partial> parts(threads);
+            const uint64_t nChunks = (count + 4095) / 4096;
+            std::atomic<uint64_t> next{0};
+            const bool deriveFromFlip = SingleStream && s == 1;
+            const uint16_t* dArr = dtm[deriveFromFlip ? 0 : s].data();
+            parallel_workers(threads, [&](int tid) {
+                auto& P = parts[tid];
+                for (uint64_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < nChunks;) {
+                    const uint64_t lo = c * 4096;
+                    const uint64_t hi = std::min(count, lo + 4096);
+                    for (uint64_t i = lo; i < hi; ++i) {
+                        const uint64_t srcIdx = deriveFromFlip ? layout.flip_index(i) : i;
+                        const uint16_t raw = dArr[srcIdx];
+                        if (raw == 0xFFFFu) { ++P.inv; continue; }
+                        const uint16_t cval = raw & (kDtmWin | kDtmPly);
+                        if (cval == 0) { ++P.zero; continue; }
+                        const uint16_t d = (uint16_t)(cval & 0x7FFu);
+                        if (cval & 0x800u) {
+                            ++P.lw;
+                            if (d > P.maxD || (d == P.maxD && i < P.maxIdx)) { P.maxD = d; P.maxIdx = i; }
+                        } else {
+                            ++P.norm;
+                        }
+                    }
+                }
+            });
+            uint16_t maxD = 0; uint64_t maxIdx = 0;
+            for (const auto& P : parts) {
+                dtmStat.longwinCount[s] += P.lw; dtmStat.normalCount[s] += P.norm;
+                dtmStat.zeroCount[s] += P.zero; dtmStat.invalidCount[s] += P.inv;
+                if (P.maxD > maxD || (P.maxD == maxD && P.maxD > 0 && P.maxIdx < maxIdx)) {
+                    maxD = P.maxD; maxIdx = P.maxIdx;
+                }
+            }
+            dtmStat.maxDistance[s] = maxD;
+            dtmStat.maxIdx[s] = maxIdx;
+            if (maxD) {
+                RetroLayout::Position p;
+                layout.decode<false>(maxIdx, p);
+                dtmStat.text[s] = format_info_board_text(p.board, s);
+            }
+        }
+        if (repRules) {
+            // Rep-rules path needs high flags (0xF000) masked off and 0xFFFF cleared before output.
+            fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                for (int s = 0; s < kStreams; ++s)
+                    for (uint64_t i = lo; i < hi; ++i)
+                        dtm[s][i] = (dtm[s][i] == 0xFFFFu) ? 0u : (dtm[s][i] & (kDtmWin | kDtmPly));
+            });
+        }
+    } else {
+        compute_dtm_stats(layout, valid, dtm, threads, dtmStat);
+        if (!genCfg.packInvalidDist) { valid[0].reset(); valid[1].reset(); }
+    }
+
+    const bool keepDtmSentinelForWrite = !repRules;
+    {
+        bool dtmEmpty[2] = {true, true};
+        for (unsigned s = 0; s < streamCount; ++s) {
+            dtmEmpty[s] = (dtmStat.longwinCount[s] == 0 && dtmStat.normalCount[s] == 0);
+        }
+        const uint64_t liveBytes = deps.ram_used_bytes()
+            + count * sizeof(uint16_t) * kStreams
+            + (valid[0].empty() ? 0ull : bmBytes * kStreams);
+        const uint64_t compBudget = calc_compress_mem_budget(totalHashBytes, liveBytes);
+        constexpr size_t kLzdtBlock = 0x100000;
+        const std::string dtmPath = "dtm/" + name + ".lzdtm";
+        BlockProducer dtmProd;
+        if (keepDtmSentinelForWrite) {
+            dtmProd = [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
+                constexpr uint64_t kWordsPerBlk = kLzdtBlock / sizeof(uint16_t);
+                const uint16_t* src = dtm[s].data() + uint64_t(b) * kWordsPerBlk;
+                uint16_t* out = reinterpret_cast<uint16_t*>(dst);
+                const size_t nWords = len / sizeof(uint16_t);
+                for (size_t k = 0; k < nWords; ++k) {
+                    const uint16_t v = src[k];
+                    out[k] = (v == 0xFFFFu) ? 0u : v;
+                }
+            };
+        } else {
+            dtmProd = [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
+                const uint8_t* base = reinterpret_cast<const uint8_t*>(dtm[s].data());
+                std::memcpy(dst, base + uint64_t(b) * kLzdtBlock, len);
+            };
+        }
+        if (!write_lzdt_stream(
+                dtmPath, 0xC7B382A6u, count, streamCount, dtmEmpty,
+                dtmProd, auxKey, genCfg.threads, 0,
+                repRules ? make_valid_producer() : make_sentinel_valid_producer(dtm),
+                genCfg.packInvalidDist ? &u16Strides : nullptr,
+                compBudget)) {
+            errOut = "write .lzdtm failed";
+            return false;
+        }
+        valid[0].reset(); valid[1].reset();
+        if (!write_file_simple("dtm/" + name + ".info", build_stat_block(dtmStat))) {
+            errOut = "write dtm .info failed: " + name;
+            return false;
+        }
+        deps.register_disk_path(pack_material_key(sig), dtmPath);
+    }
+
+    const char* dumpDtm = std::getenv("XQ_DUMP_DTM");
+    if (keepDtmSentinelForWrite && (parentRefs > 0 || dumpDtm)) {
+        fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+            for (int s = 0; s < kStreams; ++s)
+                for (uint64_t i = lo; i < hi; ++i)
+                    if (dtm[s][i] == 0xFFFFu) dtm[s][i] = 0u;
+        });
+    }
+    if (dumpDtm) {
+        for (int s2 = 0; s2 < kStreams; ++s2) {
+            const std::string p = std::string(dumpDtm) + name + ".s" + (char)('0' + s2);
+            FILE* f = std::fopen(p.c_str(), "wb");
+            if (f) { std::fwrite(dtm[s2].data(), 2, (size_t)count, f); std::fclose(f); }
+        }
+    }
+
+    // Hand off finished DTM planes to DepStore (evicted immediately if parentRefs == 0).
+    deps.store_from_ram(sig, sym, cfg, dtm, parentRefs, genCfg.threads);
+    return true;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Public repetition-rule DTM entrypoints (shared with Backend B & tools)
+// ---------------------------------------------------------------------------
+bool seed_repetition_dtm_from_wdl_fn(
+    const RetroLayout& layout,
+    const std::function<bool(int, uint64_t)>& isValid,
+    const std::function<uint8_t(int, uint64_t)>& wdlClass,
+    LargeBuf<uint16_t> (&dtm)[2], bool singleStream,
+    bool thinkDoubleChase,
+    const std::function<uint16_t(uint8_t, int, const RetroLayout::Position&, int, int)>& fastCapture,
+    int threads) {
+    if (!layout.count) return false;
+    if (layout.count <= UINT32_MAX) {
+        return singleStream
+            ? seed_repetition_dtm_generic<uint32_t, true>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads)
+            : seed_repetition_dtm_generic<uint32_t, false>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads);
+    }
+    return singleStream
+        ? seed_repetition_dtm_generic<uint64_t, true>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads)
+        : seed_repetition_dtm_generic<uint64_t, false>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads);
+}
+
+bool refine_repetition_dtm_fast(const RetroLayout& layout,
+                                uint16_t* dtmPlanes[2], bool singleStream,
+                                bool thinkDoubleChase,
+                                const std::function<uint16_t(uint8_t, int, const Board&)>& capture,
+                                int threads) {
+    if (!layout.count) return false;
+    if (layout.count <= UINT32_MAX) {
+        return singleStream
+            ? refine_repetition_dtm_impl<uint32_t, true>(layout, dtmPlanes, thinkDoubleChase, capture, threads)
+            : refine_repetition_dtm_impl<uint32_t, false>(layout, dtmPlanes, thinkDoubleChase, capture, threads);
+    }
+    return singleStream
+        ? refine_repetition_dtm_impl<uint64_t, true>(layout, dtmPlanes, thinkDoubleChase, capture, threads)
+        : refine_repetition_dtm_impl<uint64_t, false>(layout, dtmPlanes, thinkDoubleChase, capture, threads);
+}
+
+bool refine_repetition_dtm(TableCtx& tc, bool thinkDoubleChase, const DtmCaptureLookup& capture) {
+    if (!tc.count || tc.dtm[0].size() != tc.count || tc.dtm[1].size() != tc.count) return false;
+    RetroLayout layout(tc.cfg, false);
+    uint16_t* ptrs[2] = {tc.dtm[0].data(), tc.dtm[1].data()};
+    return refine_repetition_dtm_fast(layout, ptrs, false, thinkDoubleChase, capture, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Calibrated resource estimation, disk check, and auto-router
+// ---------------------------------------------------------------------------
+namespace {
+
+uint64_t mul_sat(uint64_t a, uint64_t b) {
+    if (a == 0 || b == 0) return 0;
+    if (a > UINT64_MAX / b) return UINT64_MAX;
+    return a * b;
+}
+
+uint64_t mul_div_ceil_sat(uint64_t a, uint64_t num, uint64_t den) {
+    if (a == 0 || num == 0) return 0;
+    const uint64_t q = a / den;
+    const uint64_t r = a % den;
+    const uint64_t hi = mul_sat(q, num);
+    const uint64_t lo = (mul_sat(r, num) + den - 1ull) / den;
+    return (hi > UINT64_MAX - lo) ? UINT64_MAX : (hi + lo);
+}
+
+const char* solver_mode_label(SolverMode m) {
+    switch (m) {
+    case SolverMode::Auto: return "auto";
+    case SolverMode::Compact: return "compact";
+    case SolverMode::PawnSlice: return "slice";
+    case SolverMode::Bitmap: return "bitmap";
+    case SolverMode::External: return "external";
+    }
+    return "unknown";
+}
+
+std::vector<MaterialSignature> direct_child_sigs(const MaterialSignature& sig) {
+    std::vector<MaterialSignature> out;
+    std::set<uint64_t> seen;
+    auto add = [&](MaterialSignature r) {
+        const bool has = r.red.rook || r.red.knight || r.red.cannon || r.red.pawn ||
+                         r.black.rook || r.black.knight || r.black.cannon || r.black.pawn;
+        if (!has) return;
+        const auto canon = canonical_material(r, nullptr);
+        const uint64_t k = pack_material_key(canon);
+        if (seen.insert(k).second) out.push_back(canon);
+    };
+    if (sig.red.advisor) { auto r = sig; --r.red.advisor; add(r); }
+    if (sig.red.bishop)  { auto r = sig; --r.red.bishop;  add(r); }
+    if (sig.red.knight)  { auto r = sig; --r.red.knight;  add(r); }
+    if (sig.red.rook)    { auto r = sig; --r.red.rook;    add(r); }
+    if (sig.red.cannon)  { auto r = sig; --r.red.cannon;  add(r); }
+    if (sig.red.pawn)    { auto r = sig; --r.red.pawn;    add(r); }
+    if (sig.black.advisor) { auto r = sig; --r.black.advisor; add(r); }
+    if (sig.black.bishop)  { auto r = sig; --r.black.bishop;  add(r); }
+    if (sig.black.knight)  { auto r = sig; --r.black.knight;  add(r); }
+    if (sig.black.rook)    { auto r = sig; --r.black.rook;    add(r); }
+    if (sig.black.cannon)  { auto r = sig; --r.black.cannon;  add(r); }
+    if (sig.black.pawn)    { auto r = sig; --r.black.pawn;    add(r); }
+    return out;
+}
+
+uint16_t rd_le16(const uint8_t* p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+uint64_t rd_le64(const uint8_t* p) {
+    uint64_t x = 0;
+    for (int i = 0; i < 8; ++i) x |= uint64_t(p[i]) << (8 * i);
+    return x;
+}
+
+std::string strip_trailing_slash(std::string s) {
+    while (!s.empty() && (s.back() == '/' || s.back() == '\\')) s.pop_back();
+    return s;
+}
+
+std::string find_file_in_roots(const std::vector<std::string>& searchPaths,
+                               const std::string& subdir,
+                               const std::string& filename) {
+    const std::string local = subdir + "/" + filename;
+    if (file_exists_nonempty(local)) return local;
+    for (const auto& rawDir : searchPaths) {
+        const std::string dir = strip_trailing_slash(rawDir);
+        if (dir.empty()) continue;
+        const std::string p1 = dir + "/" + subdir + "/" + filename;
+        if (file_exists_nonempty(p1)) return p1;
+        const std::string p2 = dir + "/" + filename;
+        if (file_exists_nonempty(p2)) return p2;
+    }
+    return {};
+}
+
+} // namespace
+
+uint64_t calc_compact_ram_bytes(uint64_t count, bool symmetric, bool repRules, bool needDtm) {
+    if (repRules) {
+        // DTC embeds 8-bit degree inside code_ (zero deg_ array -> 2.125N / 4.25N);
+        // Phase A3 repetition DTM peaks at 2.625N (sym) / 5.0N (asym) with valid folded into wdl.
+        if (needDtm) return calc_rep_dtm_ram_bytes(count, symmetric);
+        return mul_div_ceil_sat(count, symmetric ? 18ull : 36ull, 8ull); // 2.25N / 4.5N
+    }
+    return mul_sat(count, symmetric ? 4ull : 7ull);
+}
+
+uint64_t calc_rep_dtm_ram_bytes(uint64_t count, bool symmetric) {
+    // Calibrated peak for repetition DTM (valid folded into 2-bit wdl, bmLoss reused as settledWin,
+    // seenBm allocated after bmWin freed, hybrid dense/sparse Stage 3/5/refine with bounded buckets):
+    //   2*s*N (u16 dtm) + 0.25*s*N (wdl+valid) + 0.125*s*N (unsettled) + 0.25*N (2 shared bitmaps)
+    //   = 2.625 * N (sym, s=1) or 5.0 * N (asym, s=2) -> strictly lower than 18.2's 5.25N!
+    return mul_div_ceil_sat(count, symmetric ? 21ull : 40ull, 8ull);
+}
+
+uint64_t calc_bitmap_ram_bytes(uint64_t count, bool symmetric, bool repRules, bool needDtm) {
+    if (!repRules) {
+        return mul_div_ceil_sat(count, symmetric ? 7ull : 14ull, 10ull);
+    }
+    if (needDtm) {
+        return calc_rep_dtm_ram_bytes(count, symmetric);
+    }
+    // Repetition DTC adjudication without DTM:
+    //   s*N (u8 flags) + (4*s + 1) * ceil(N/8) bitmaps (valid/win/loss/blocked + seenBm)
+    //   = 1.625 * N (sym, s=1) or 3.125 * N (asym, s=2).
+    return mul_div_ceil_sat(count, symmetric ? 13ull : 25ull, 8ull);
+}
+
+uint64_t calc_external_tmp_bytes(uint64_t count, bool symmetric, bool repRules) {
+    // Shard bitmaps (0.5*s*N) + ExtDeltaLayer (~1.5-2.0*s*N) + cross-shard seed/msg queues
+    // + sparse adj/checkpoints (~1.0-1.5*s*N) => ~3.5*s*N (non-rep) / ~4.0*s*N (rep).
+    const uint64_t s = symmetric ? 1ull : 2ull;
+    return mul_div_ceil_sat(count, s * (repRules ? 40ull : 35ull), 10ull);
+}
+
+uint64_t calc_direct_deps_ram_bytes(const MaterialSignature& sig) {
+    uint64_t total = 0;
+    for (const auto& child : direct_child_sigs(sig)) {
+        auto cfgOpt = build_rank_config(child);
+        if (!cfgOpt) continue;
+        const uint64_t streams = (child.red == child.black) ? 1ull : 2ull;
+        const uint64_t bytes = mul_sat(cfgOpt->logicalEntryCount, streams * sizeof(uint16_t));
+        total = (total > UINT64_MAX - bytes) ? UINT64_MAX : (total + bytes);
+    }
+    return total;
+}
+
+uint64_t calc_table_solve_budget(const GenConfig& cfg, uint64_t directDepsBytes) {
+    const uint64_t totalBytes = mul_sat(cfg.hashMB, 1024ull * 1024ull);
+    const uint64_t floor65 = (totalBytes / 100ull) * 65ull + ((totalBytes % 100ull) * 65ull) / 100ull;
+    if (cfg.depRamMB > 0 || cfg.depLruMB > 0) {
+        const uint64_t explicitDep = mul_sat(cfg.depRamMB + cfg.depLruMB, 1024ull * 1024ull);
+        const uint64_t avail = (totalBytes > explicitDep) ? (totalBytes - explicitDep) : (totalBytes / 2ull);
+        const uint64_t cap85 = (totalBytes / 100ull) * 85ull;
+        const uint64_t raw = (avail / 100ull) * 90ull;
+        return std::min(cap85, std::max(totalBytes / 2ull, raw));
+    }
+    // Dynamic budget split (no 4 GiB / 1 GiB cap):
+    // Reserve what direct children actually need (up to 25% of Hash), plus LRU if spilling,
+    // while keeping >= 15% of Hash headroom for encoders/buckets/allocator overhead.
+    const uint64_t cap85 = (totalBytes / 100ull) * 85ull;
+    const uint64_t depCap25 = totalBytes / 4ull;
+    const uint64_t depWithPad = (directDepsBytes > UINT64_MAX - (64ull << 20))
+                                    ? UINT64_MAX
+                                    : (directDepsBytes + (64ull << 20));
+    const uint64_t depReserve = std::min(depWithPad, depCap25);
+    const uint64_t lruReserve = (directDepsBytes > depReserve)
+                                    ? std::min(totalBytes / 10ull,
+                                               std::max<uint64_t>(64ull << 20, (directDepsBytes - depReserve) / 2ull))
+                                    : std::min<uint64_t>(64ull << 20, totalBytes / 16ull);
+    const uint64_t raw = (totalBytes > depReserve + lruReserve)
+                             ? (totalBytes - depReserve - lruReserve)
+                             : floor65;
+    return std::max(floor65, std::min(cap85, raw));
+}
+
+uint64_t calc_min_hash_mb_for_solve(uint64_t requiredSolveBytes) {
+    // Exact minimum Hash (MiB) where per-table tight dep-cache fallback covers requiredSolveBytes:
+    // tightSolveBudget = min(0.85 * H, 0.90 * (H - min(48 GiB, H * 3/32))).
+    const uint64_t hCap85 = mul_div_ceil_sat(requiredSolveBytes, 100ull, 85ull);
+    const uint64_t hFixed = mul_div_ceil_sat(requiredSolveBytes, 100ull, 90ull);
+    const uint64_t hFixedPad = (hFixed > UINT64_MAX - (48ull << 30)) ? UINT64_MAX : (hFixed + (48ull << 30));
+    const uint64_t hProp = mul_div_ceil_sat(requiredSolveBytes, 320ull, 261ull); // 0.90 * 29/32
+    const uint64_t minBytes = std::max(hCap85, std::min(hFixedPad, hProp));
+    return mul_div_ceil_sat(minBytes, 1ull, 1024ull * 1024ull);
+}
+
+uint64_t get_dir_free_bytes(const std::string& dir) {
+    const std::string target = dir.empty() ? "." : dir;
+#ifdef _WIN32
+    ULARGE_INTEGER avail{}, total{}, freeBytes{};
+    if (GetDiskFreeSpaceExA(target.c_str(), &avail, &total, &freeBytes)) {
+        return (uint64_t)avail.QuadPart;
+    }
+    if (GetDiskFreeSpaceExA(".", &avail, &total, &freeBytes)) {
+        return (uint64_t)avail.QuadPart;
+    }
+    return 0;
+#else
+    struct statvfs st{};
+    if (statvfs(target.c_str(), &st) == 0) {
+        return mul_sat((uint64_t)st.f_bavail, (uint64_t)st.f_frsize);
+    }
+    if (statvfs(".", &st) == 0) {
+        return mul_sat((uint64_t)st.f_bavail, (uint64_t)st.f_frsize);
+    }
+    return 0;
+#endif
+}
+
+namespace {
+
+struct CacheTier {
+    bool tight = false;
+    uint64_t solveBudget = 0;
+    uint64_t fixedDepRam = 0;  // non-zero when user-explicit or tight fallback
+    uint64_t fixedDepLru = 0;
+};
+
+const char* block_reason_label(BlockReason r) {
+    switch (r) {
+        case BlockReason::Memory:        return "MEM";
+        case BlockReason::TempDisk:      return "DISK";
+        case BlockReason::DependencyDtm: return "DEP-DTM";
+        default:                         return "OK";
+    }
+}
+
+} // namespace
+
+RouteDecision decide_table_route(const MaterialSignature& sigCanonical,
+                                 const RankConfig& rank,
+                                 const GenConfig& cfg,
+                                 bool needDtm,
+                                 int parentRefs) {
+    RouteDecision d;
+    const uint64_t count = rank.logicalEntryCount;
+    const bool sym = (sigCanonical.red == sigCanonical.black);
+    const bool repRules = has_repetition_rules_sig(sigCanonical);
+    const bool hasPawns = can_pawn_slice(sigCanonical);
+    const std::string name = material_name(sigCanonical);
+    const uint64_t s = sym ? 1ull : 2ull;
+    const uint64_t totalBytes = mul_sat(cfg.hashMB, 1024ull * 1024ull);
+
+    d.directDepsBytes = calc_direct_deps_ram_bytes(sigCanonical);
+    d.effectiveNeedDtm = needDtm;
+
+    const uint64_t compactFull = calc_compact_ram_bytes(count, sym, repRules, true);
+    const uint64_t compactNoDtm = calc_compact_ram_bytes(count, sym, repRules, false);
+    const uint64_t repDtmNeed = calc_rep_dtm_ram_bytes(count, sym);
+    const uint64_t bitmapFull = calc_bitmap_ram_bytes(count, sym, repRules, true);
+    const uint64_t bitmapNoDtm = calc_bitmap_ram_bytes(count, sym, repRules, false);
+
+    // Build per-table cache tiers:
+    // - Tier 0 (fast): default dynamic DepStore budget (65%-85% solveBudget).
+    // - Tier 1 (tight fallback): shrink DepStore to <= 32 GiB RAM + 16 GiB LRU (scaled down on small RAM)
+    //   ONLY for tables where Tier 0 cannot fit, unlocking up to 85% solveBudget per table without
+    //   slowing down smaller tables in the batch.
+    std::vector<CacheTier> tiers;
+    const uint64_t fastSolve = calc_table_solve_budget(cfg, d.directDepsBytes);
+    if (cfg.depRamMB > 0 || cfg.depLruMB > 0) {
+        const uint64_t expRam = cfg.depRamMB > 0
+            ? mul_sat(cfg.depRamMB, 1024ull * 1024ull)
+            : std::max<uint64_t>(64ull << 20, totalBytes / 4ull);
+        const uint64_t expLru = cfg.depLruMB > 0
+            ? mul_sat(cfg.depLruMB, 1024ull * 1024ull)
+            : std::max<uint64_t>(64ull << 20, totalBytes / 10ull);
+        tiers.push_back({false, fastSolve, expRam, expLru});
+    } else {
+        tiers.push_back({false, fastSolve, 0ull, 0ull});
+        const uint64_t tightRamCap = std::min<uint64_t>(32ull << 30, std::max<uint64_t>(4ull << 20, totalBytes / 16ull));
+        const uint64_t tightLruCap = std::min<uint64_t>(16ull << 30, std::max<uint64_t>(4ull << 20, totalBytes / 32ull));
+        const uint64_t tightDepRam = (d.directDepsBytes > 0)
+            ? std::min<uint64_t>(d.directDepsBytes + std::min<uint64_t>(64ull << 20, totalBytes / 32ull), tightRamCap)
+            : std::min<uint64_t>(4ull << 20, tightRamCap);
+        const uint64_t tightDepLru = (d.directDepsBytes > tightDepRam)
+            ? tightLruCap
+            : std::min<uint64_t>(4ull << 20, tightLruCap);
+        const uint64_t explicitDep = tightDepRam + tightDepLru;
+        const uint64_t avail = (totalBytes > explicitDep) ? (totalBytes - explicitDep) : (totalBytes / 2ull);
+        const uint64_t cap85 = (totalBytes / 100ull) * 85ull;
+        const uint64_t raw = (avail / 100ull) * 90ull;
+        const uint64_t tightSolve = std::min(cap85, std::max(fastSolve, raw));
+        if (tightSolve > fastSolve) {
+            tiers.push_back({true, tightSolve, tightDepRam, tightDepLru});
+        }
+    }
+
+    const bool checkDisk = (!cfg.ignoreDiskCheck && count >= (1ull << 20));
+    const uint64_t availTmp = checkDisk
+        ? ((cfg.tmpLimitMB > 0) ? mul_sat(cfg.tmpLimitMB, 1024ull * 1024ull) : get_dir_free_bytes(cfg.tmpDir))
+        : 0ull;
+
+    // Partition DepStore RAM/LRU budgets for a candidate (backend, tier, estSolveRam).
+    auto compute_dep_budgets = [&](const CacheTier& tier, uint64_t estSolveRam,
+                                   uint64_t& depRamOut, uint64_t& depLruOut) {
+        if (tier.fixedDepRam > 0 || tier.fixedDepLru > 0) {
+            depRamOut = tier.fixedDepRam;
+            depLruOut = tier.fixedDepLru;
+            return;
+        }
+        const uint64_t usable90 = (totalBytes / 100ull) * 90ull;
+        const uint64_t rem = (usable90 > estSolveRam)
+            ? (usable90 - estSolveRam)
+            : std::max<uint64_t>(128ull << 20, totalBytes / 8ull);
+        if (d.directDepsBytes > 0 && rem >= d.directDepsBytes + (128ull << 20)) {
+            depRamOut = std::max<uint64_t>(64ull << 20, rem - (128ull << 20));
+            depLruOut = std::min<uint64_t>(256ull << 20, std::max<uint64_t>(64ull << 20, rem / 8ull));
+        } else {
+            depRamOut = std::max<uint64_t>(64ull << 20, (rem * 45ull) / 100ull);
+            depLruOut = std::max<uint64_t>(64ull << 20, (rem * 45ull) / 100ull);
+        }
+    };
+
+    struct EvalResult {
+        bool memOk = false;
+        bool diskOk = false;
+        uint64_t estSolveRam = 0;
+        uint64_t estTmpDisk = 0;
+        uint64_t hardTmpFloor = 0;
+        uint64_t minReqRam = 0;
+        uint64_t depRam = 0;
+        uint64_t depLru = 0;
+        PawnSlicePlan slicePlan;
+    };
+
+    auto eval_candidate = [&](SolverMode be, const CacheTier& tier, bool wantDtm) -> EvalResult {
+        EvalResult r;
+        uint64_t baseTmp = 0;
+        uint64_t floorPct = 80ull;
+
+        if (be == SolverMode::Compact) {
+            const uint64_t need = wantDtm ? compactFull : compactNoDtm;
+            r.estSolveRam = need;
+            r.minReqRam = need;
+            r.memOk = (need <= tier.solveBudget);
+            baseTmp = 0ull; // Backend A writes zero backend scratch; only spilled deps use tmpDir.
+            floorPct = 80ull;
+        } else if (be == SolverMode::PawnSlice) {
+            if (!hasPawns) return r;
+            r.slicePlan = plan_pawn_slicer(sigCanonical, rank, tier.solveBudget, totalBytes,
+                                           wantDtm, cfg.sliceBitmap, cfg.packInvalidDist);
+            r.estSolveRam = r.slicePlan.estPeakRamBytes;
+            r.minReqRam = r.slicePlan.minRequiredRamBytes;
+            r.memOk = r.slicePlan.valid && r.slicePlan.feasible;
+            baseTmp = r.slicePlan.estTmpDiskBytes;
+            floorPct = 80ull;
+        } else if (be == SolverMode::Bitmap) {
+            const uint64_t need = wantDtm ? bitmapFull : bitmapNoDtm;
+            r.estSolveRam = need;
+            r.minReqRam = need;
+            r.memOk = (need <= tier.solveBudget);
+            baseTmp = mul_sat(count, s * 2ull);
+            floorPct = 80ull;
+        } else {
+            // External sharded backend
+            const uint64_t shardRam = (cfg.shardMB > 0)
+                ? mul_sat(cfg.shardMB, 1024ull * 1024ull)
+                : std::min<uint64_t>(tier.solveBudget / 2ull,
+                                     std::max<uint64_t>(256ull << 20, mul_sat(count, s) / 4ull));
+            const uint64_t repReq = (repRules && wantDtm) ? repDtmNeed : 0ull;
+            r.estSolveRam = std::max(shardRam, repReq);
+            r.minReqRam = std::max<uint64_t>(repReq, (cfg.shardMB > 0) ? shardRam : (256ull << 20));
+            r.memOk = (!repRules || !wantDtm || repDtmNeed <= tier.solveBudget) && (r.estSolveRam <= tier.solveBudget);
+            baseTmp = calc_external_tmp_bytes(count, sym, repRules);
+            floorPct = 70ull;
+        }
+
+        compute_dep_budgets(tier, r.estSolveRam, r.depRam, r.depLru);
+        uint64_t spilledEst = 0;
+        if (d.directDepsBytes > r.depRam) {
+            spilledEst = (d.directDepsBytes - r.depRam) / 2ull;
+        }
+        r.estTmpDisk = (baseTmp > UINT64_MAX - spilledEst) ? UINT64_MAX : (baseTmp + spilledEst);
+        r.hardTmpFloor = mul_div_ceil_sat(r.estTmpDisk, floorPct, 100ull);
+        r.diskOk = (!checkDisk || availTmp == 0 || r.estTmpDisk == 0 || availTmp >= r.hardTmpFloor);
+        return r;
+    };
+
+    auto apply_decision = [&](SolverMode be, const CacheTier& tier, const EvalResult& er, bool wantDtm) {
+        d.backend = be;
+        d.effectiveNeedDtm = wantDtm;
+        d.usedTightDepCache = tier.tight;
+        d.solveBudgetBytes = tier.solveBudget;
+        d.estSolveRamBytes = er.estSolveRam;
+        d.estTmpDiskBytes = er.estTmpDisk;
+        d.depRamBytes = er.depRam;
+        d.depLruBytes = er.depLru;
+        if (be == SolverMode::PawnSlice) {
+            d.sliceAutoBitmap = (er.slicePlan.bitmapLayers > 0);
+            d.sliceBitmapLayers = er.slicePlan.bitmapLayers;
+            d.sliceBucketLayers = er.slicePlan.bucketLayers;
+            d.sliceDiskChildLayers = er.slicePlan.diskChildLayers;
+        } else {
+            d.sliceAutoBitmap = false;
+            d.sliceBitmapLayers = 0;
+            d.sliceBucketLayers = 0;
+            d.sliceDiskChildLayers = 0;
+        }
+    };
+
+    // Try selecting the best feasible backend for a fixed completeness target `wantDtm`.
+    // Returns true if a feasible (RAM + temp disk) candidate was found.
+    struct FailureTrack {
+        bool anyMemOk = false;
+        SolverMode diskBlockedBe = SolverMode::External;
+        uint64_t minDiskNeed = UINT64_MAX;
+        uint64_t minDiskFloor = UINT64_MAX;
+        SolverMode memBlockedBe = SolverMode::Compact;
+        uint64_t minRamNeed = UINT64_MAX;
+        uint64_t maxSolveBudget = 0;
+        std::string extraMemReason;
+    };
+
+    auto try_route = [&](bool wantDtm, FailureTrack& fail) -> bool {
+        // Build ordered backend preference list (fastest first).
+        std::vector<SolverMode> order;
+        if (cfg.mode == SolverMode::Compact) {
+            order = {SolverMode::Compact};
+        } else if (cfg.mode == SolverMode::PawnSlice) {
+            if (hasPawns) order = {SolverMode::PawnSlice};
+            else order = {SolverMode::Compact, SolverMode::Bitmap, SolverMode::External};
+        } else if (cfg.mode == SolverMode::Bitmap) {
+            order = {SolverMode::Bitmap};
+        } else if (cfg.mode == SolverMode::External) {
+            order = {SolverMode::External};
+        } else {
+            // Auto ladder: fast in-memory -> per-layer slice -> bitmap -> external.
+            // Within each backend, try fast dep cache first, then per-table tight dep cache fallback.
+            order.push_back(SolverMode::Compact);
+            if (hasPawns) order.push_back(SolverMode::PawnSlice);
+            order.push_back(SolverMode::Bitmap);
+            order.push_back(SolverMode::External);
+        }
+
+        for (SolverMode be : order) {
+            for (const CacheTier& tier : tiers) {
+                fail.maxSolveBudget = std::max(fail.maxSolveBudget, tier.solveBudget);
+                const EvalResult er = eval_candidate(be, tier, wantDtm);
+
+                // Explicit `--mode compact` honors user override (still adopts tight dep cache if needed).
+                if (cfg.mode == SolverMode::Compact) {
+                    if (er.memOk || &tier == &tiers.back()) {
+                        apply_decision(be, tier, er, wantDtm);
+                        d.feasible = true;
+                        d.blockReason = BlockReason::None;
+                        return true;
+                    }
+                    continue;
+                }
+
+                if (er.memOk && er.diskOk) {
+                    apply_decision(be, tier, er, wantDtm);
+                    d.feasible = true;
+                    d.blockReason = BlockReason::None;
+                    return true;
+                }
+                if (er.memOk && !er.diskOk) {
+                    fail.anyMemOk = true;
+                    if (er.estTmpDisk < fail.minDiskNeed) {
+                        fail.minDiskNeed = er.estTmpDisk;
+                        fail.minDiskFloor = er.hardTmpFloor;
+                        fail.diskBlockedBe = be;
+                        apply_decision(be, tier, er, wantDtm);
+                    }
+                } else if (!er.memOk) {
+                    if (er.minReqRam > 0 && er.minReqRam < fail.minRamNeed) {
+                        fail.minRamNeed = er.minReqRam;
+                        fail.memBlockedBe = be;
+                        if (be == SolverMode::PawnSlice && !er.slicePlan.reason.empty()) {
+                            fail.extraMemReason = er.slicePlan.reason;
+                        } else {
+                            fail.extraMemReason.clear();
+                        }
+                        if (!fail.anyMemOk) apply_decision(be, tier, er, wantDtm);
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    FailureTrack fail;
+    if (try_route(needDtm, fail)) {
+        return d;
+    }
+
+    // Explicit SaveDTM=auto fallback for leaf repetition-rule tables ONLY (never silent for SaveDTM=1 or deps).
+    if (repRules && needDtm && cfg.saveDtm == SaveDtmMode::Auto && parentRefs == 0 && cfg.mode == SolverMode::Auto) {
+        FailureTrack failNoDtm;
+        if (try_route(false, failNoDtm)) {
+            d.fellBackNoDtm = true;
+            return d;
+        }
+        // If even WDL+DTC failed (e.g., disk full), report that concrete blocker.
+        fail = failNoDtm;
+    }
+
+    d.feasible = false;
+    if (fail.anyMemOk) {
+        d.blockReason = BlockReason::TempDisk;
+        d.error = std::string(solver_mode_label(fail.diskBlockedBe)) +
+                  " backend: insufficient temp disk space in '" + cfg.tmpDir + "' for " + name +
+                  " (need ~" + std::to_string(fail.minDiskNeed >> 20) + " MiB, hard floor " +
+                  std::to_string(fail.minDiskFloor >> 20) + " MiB, available " +
+                  std::to_string(availTmp >> 20) + " MiB; expand --tmp / Tmp_Path or pass --ignore-disk-check)";
+    } else {
+        const uint64_t reqBytes = (repRules && needDtm) ? repDtmNeed : fail.minRamNeed;
+        const uint64_t needMiB = (reqBytes + (1ull << 20) - 1ull) >> 20;
+        const uint64_t minHashMB = calc_min_hash_mb_for_solve(reqBytes);
+        const bool depForcedDtm = (repRules && needDtm && parentRefs > 0);
+        d.blockReason = depForcedDtm ? BlockReason::DependencyDtm : BlockReason::Memory;
+        if (repRules && needDtm) {
+            d.error = std::string(solver_mode_label(d.backend)) + " backend: repetition-rule DTM for " + name +
+                      " requires ~" + std::to_string(needMiB) + " MiB RAM (exceeds max solve budget " +
+                      std::to_string(fail.maxSolveBudget >> 20) + " MiB even with tight dep cache; set -m / Hash >= " +
+                      std::to_string(minHashMB) +
+                      (parentRefs == 0 ? ", or set SaveDTM=0/auto (--no-dtm / --auto-dtm) for WDL+DTC only)"
+                                       : "; table is required as a DTM dependency for higher tables)");
+        } else {
+            d.error = std::string(solver_mode_label(fail.memBlockedBe)) + " backend: " + name + " requires ~" +
+                      std::to_string(needMiB) + " MiB RAM (exceeds max solve budget " +
+                      std::to_string(fail.maxSolveBudget >> 20) + " MiB; set -m / Hash >= " +
+                      std::to_string(minHashMB) + ")";
+        }
+    }
+    return d;
+}
+
+// ---------------------------------------------------------------------------
+// Generator driver (pruned incremental closure, verification, locality scheduling)
+// ---------------------------------------------------------------------------
+Generator::Generator(const GenConfig& cfg) : cfg_(cfg) {
+    const uint64_t totalBytes = mul_sat(cfg_.hashMB, 1024ull * 1024ull);
+    const uint64_t depRam = cfg_.depRamMB > 0
+        ? mul_sat(cfg_.depRamMB, 1024ull * 1024ull)
+        : std::max<uint64_t>(64ull << 20, totalBytes / 4ull);
+    const uint64_t lruRam = cfg_.depLruMB > 0
+        ? mul_sat(cfg_.depLruMB, 1024ull * 1024ull)
+        : std::max<uint64_t>(64ull << 20, totalBytes / 10ull);
+    deps_.configure(depRam, lruRam, cfg_.tmpDir);
+}
+
+bool Generator::verify_dtm_semantic(const MaterialSignature& sigCanonical, const RankConfig& rank,
+                                    const std::string& lzdtmPath, const std::string& infoPath,
+                                    std::string& reasonOut) const {
+    LzdtFileMeta meta;
+    if (!read_lzdt_meta(lzdtmPath, meta)) {
+        reasonOut = "failed to read .lzdtm metadata";
+        return false;
+    }
+    const bool sym = (sigCanonical.red == sigCanonical.black);
+    const bool repRules = has_repetition_rules_sig(sigCanonical);
+    const uint64_t count = rank.logicalEntryCount;
+    RetroLayout layout(rank, sym);
+
+    // 1. Optional .info cross-check: verify maxIdx decodes to a legal slot matching 0x800 | maxDistance.
+    if (!infoPath.empty() && verify_info_file(infoPath)) {
+        FILE* f = std::fopen(infoPath.c_str(), "rb");
+        if (f) {
+            uint8_t buf[0x148];
+            const bool rdOk = (std::fread(buf, 1, sizeof(buf), f) == sizeof(buf));
+            std::fclose(f);
+            if (rdOk) {
+                for (unsigned s = 0; s < meta.mirrorCount; ++s) {
+                    const uint16_t maxDist = rd_le16(buf + 0x40 + 2 * s);
+                    const uint64_t maxIdx = rd_le64(buf + 0x138 + 8 * s);
+                    if (maxDist == 0) continue;
+                    if (maxIdx >= count || !meta.stream[s].active) {
+                        reasonOut = "dtm .info maxIdx out of range or absent stream";
+                        return false;
+                    }
+                    const uint64_t byteOff = maxIdx * sizeof(uint16_t);
+                    const uint32_t blk = (uint32_t)(byteOff / meta.stream[s].blockBytes);
+                    const size_t inBlk = (size_t)(byteOff % meta.stream[s].blockBytes);
+                    std::vector<uint8_t> raw;
+                    if (!read_lzdt_block(lzdtmPath, meta, s, blk, raw) || inBlk + 2 > raw.size()) {
+                        reasonOut = "failed to decode .info maxIdx block";
+                        return false;
+                    }
+                    const uint16_t word = rd_le16(raw.data() + inBlk);
+                    if (word != (uint16_t)(kWin | maxDist)) {
+                        reasonOut = "dtm .info maxDistance/maxIdx disagrees with .lzdtm payload";
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Sample up to 8 evenly spaced blocks per active stream and validate legal DTM invariants.
+    for (unsigned s = 0; s < meta.mirrorCount; ++s) {
+        const auto& sm = meta.stream[s];
+        if (!sm.active || sm.numBlocks == 0) continue;
+        const uint32_t maxBlocks = std::min<uint32_t>(sm.numBlocks, 8u);
+        for (uint32_t k = 0; k < maxBlocks; ++k) {
+            const uint32_t blk = (maxBlocks == 1) ? 0u
+                : (uint32_t)((uint64_t(k) * (sm.numBlocks - 1)) / (maxBlocks - 1));
+            std::vector<uint8_t> raw;
+            if (!read_lzdt_block(lzdtmPath, meta, s, blk, raw)) {
+                reasonOut = "LZMA block decode failed during semantic probe";
+                return false;
+            }
+            const uint64_t baseIdx = (uint64_t(blk) * sm.blockBytes) / sizeof(uint16_t);
+            const size_t nEnt = raw.size() / sizeof(uint16_t);
+            if (nEnt == 0) continue;
+            const size_t step = std::max<size_t>(1, nEnt / 512);
+            for (size_t j = 0; j < nEnt; j += step) {
+                const uint64_t idx = baseIdx + j;
+                if (idx >= count) break;
+                RetroLayout::Position pos;
+                if (!layout.decode<true>(idx, pos) || pos.board.in_check((int)s ^ 1)) continue;
+                const uint16_t code = rd_le16(raw.data() + j * 2);
+                // Legal DTM slot must only use low 12 bits (bit11 = win, bits 0..10 = ply distance).
+                if ((code & ~0xFFFu) != 0) {
+                    reasonOut = "illegal high bits in legal DTM slot (incompatible encoding)";
+                    return false;
+                }
+                if (code == 0x800u || code == 0x801u) {
+                    reasonOut = "impossible DTM win distance 0 or 1 (incompatible encoding)";
+                    return false;
+                }
+                if (pos.board.no_legal_moves((int)s)) {
+                    if (code != 1u) {
+                        reasonOut = "checkmate/no-move position has DTM=" + std::to_string(code) +
+                                    " (expected 1; incompatible DTM offset/encoding)";
+                        return false;
+                    }
+                    continue;
+                }
+                if (!repRules && code != 0) {
+                    const uint16_t dist = code & 0x7FFu;
+                    const bool isWin = (code & kWin) != 0;
+                    if (isWin && ((dist & 1u) != 0 || dist < 2)) {
+                        reasonOut = "non-repetition DTM win has odd/invalid ply distance";
+                        return false;
+                    }
+                    if (!isWin && ((dist & 1u) != 1)) {
+                        reasonOut = "non-repetition DTM loss has even ply distance";
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+std::string Generator::find_verified_dep_lzdtm(const MaterialSignature& sigCanonical,
+                                               const RankConfig& rank,
+                                               bool /*isExternalHint*/) const {
+    const std::string name = material_name(sigCanonical);
+    const unsigned mc = (sigCanonical.red == sigCanonical.black) ? 1u : 2u;
+    const uint32_t aux = material_aux(sigCanonical);
+    const bool checkHash = (cfg_.verifyExisting == VerifyLevel::Checksum ||
+                            cfg_.verifyExisting == VerifyLevel::Semantic);
+    const bool checkSem = (cfg_.verifyExisting == VerifyLevel::Semantic);
+
+    struct Cand { std::string lzdtm; std::string info; };
+    std::vector<Cand> cands;
+    cands.push_back({"dtm/" + name + ".lzdtm", "dtm/" + name + ".info"});
+    for (const auto& rawDir : cfg_.searchPaths) {
+        const std::string dir = strip_trailing_slash(rawDir);
+        if (dir.empty()) continue;
+        cands.push_back({dir + "/dtm/" + name + ".lzdtm", dir + "/dtm/" + name + ".info"});
+        cands.push_back({dir + "/" + name + ".lzdtm", dir + "/" + name + ".info"});
+    }
+
+    for (const auto& c : cands) {
+        if (!file_exists_nonempty(c.lzdtm)) continue;
+        if (cfg_.verifyExisting == VerifyLevel::Off) return c.lzdtm;
+
+        std::string reason;
+        if (!verify_lzdt_file(c.lzdtm, 0xC7B382A6u, rank.logicalEntryCount, mc, aux, checkHash, &reason)) {
+            std::fprintf(stderr, "[verify] REJECT dep %s (%s): %s\n", name.c_str(), c.lzdtm.c_str(), reason.c_str());
+            std::fflush(stderr);
+            continue;
+        }
+        if (checkSem && !verify_dtm_semantic(sigCanonical, rank, c.lzdtm, c.info, reason)) {
+            std::fprintf(stderr, "[verify] REJECT dep %s (%s): %s\n", name.c_str(), c.lzdtm.c_str(), reason.c_str());
+            std::fflush(stderr);
+            continue;
+        }
+        return c.lzdtm;
+    }
+    return {};
+}
+
+bool Generator::target_complete_on_disk(const MaterialSignature& sigCanonical, const RankConfig& rank,
+                                        bool needDtm, std::string* lzdtmOut) const {
+    const std::string name = material_name(sigCanonical);
+    const unsigned mc = (sigCanonical.red == sigCanonical.black) ? 1u : 2u;
+    const uint32_t aux = material_aux(sigCanonical);
+    const bool checkHash = (cfg_.verifyExisting == VerifyLevel::Checksum ||
+                            cfg_.verifyExisting == VerifyLevel::Semantic);
+
+    // 1. WDL (.lzw) in cwd or TB_Path
+    const std::string lzwPath = find_file_in_roots(cfg_.searchPaths, "sjk", name + ".lzw");
+    if (lzwPath.empty()) return false;
+    if (cfg_.verifyExisting != VerifyLevel::Off) {
+        std::string reason;
+        if (!verify_lzw_file(lzwPath, rank.logicalEntryCount, mc, aux, checkHash, &reason)) {
+            std::fprintf(stderr, "[verify] REJECT target %s (%s): %s\n", name.c_str(), lzwPath.c_str(), reason.c_str());
+            std::fflush(stderr);
+            return false;
+        }
+    }
+
+    // 2. DTC (.lzdtc + .info) if requested
+    if (cfg_.saveDtc) {
+        const std::string dtcPath = find_file_in_roots(cfg_.searchPaths, "cjk", name + ".lzdtc");
+        const std::string dtcInfo = find_file_in_roots(cfg_.searchPaths, "cjk", name + ".info");
+        if (dtcPath.empty() || dtcInfo.empty()) return false;
+        if (cfg_.verifyExisting != VerifyLevel::Off) {
+            std::string reason;
+            if (!verify_info_file(dtcInfo, &reason) ||
+                !verify_lzdt_file(dtcPath, 0xB19122DEu, rank.logicalEntryCount, mc, aux, checkHash, &reason)) {
+                std::fprintf(stderr, "[verify] REJECT target %s (%s): %s\n", name.c_str(), dtcPath.c_str(), reason.c_str());
+                std::fflush(stderr);
+                return false;
+            }
+        }
+    }
+
+    // 3. DTM (.lzdtm + .info) if requested (or needed as dependency)
+    if (needDtm) {
+        const std::string dtmPath = find_verified_dep_lzdtm(sigCanonical, rank);
+        const std::string dtmInfo = find_file_in_roots(cfg_.searchPaths, "dtm", name + ".info");
+        if (dtmPath.empty() || dtmInfo.empty()) return false;
+        if (cfg_.verifyExisting != VerifyLevel::Off) {
+            std::string reason;
+            if (!verify_info_file(dtmInfo, &reason)) {
+                std::fprintf(stderr, "[verify] REJECT target %s (%s): %s\n", name.c_str(), dtmInfo.c_str(), reason.c_str());
+                std::fflush(stderr);
+                return false;
+            }
+        }
+        if (lzdtmOut) *lzdtmOut = dtmPath;
+    }
+    return true;
+}
+
+int Generator::generate(const std::string& mainName) {
+    return generate_batch({mainName});
+}
+
+int Generator::generate_batch(const std::vector<std::string>& names) {
+    std::vector<MaterialSignature> targets;
+    std::set<uint64_t> targetKeys;
+    for (const auto& name : names) {
+        auto sigOpt = parse_material_name(name);
+        if (!sigOpt) { error("bad material name: " + name); return 0; }
+        const MaterialSignature sig = canonical_material(*sigOpt, nullptr);
+        if (needs_reference_rules(sig)) {
+            error(material_name(sig) + " needs 18.2 backend");
+            return 0;
+        }
+        const uint64_t k = pack_material_key(sig);
+        if (targetKeys.insert(k).second) targets.push_back(sig);
+    }
+    if (targets.empty()) return 0;
+    mainKey_ = pack_material_key(targets.back());
+
+    // -----------------------------------------------------------------------
+    // Phase 1: Top-down pruned incremental closure
+    //   - Explicit targets require full target deliverables (target_complete_on_disk).
+    //   - Pure dependencies ONLY require a verified `.lzdtm` (in cwd or TB_Path);
+    //     when found, recursion stops immediately (pruning the entire subtree!).
+    // -----------------------------------------------------------------------
+    std::map<uint64_t, MaterialSignature> keyToSig;
+    std::map<uint64_t, RankConfig> keyToRank;
+    auto ensure_rank = [&](const MaterialSignature& sig) -> const RankConfig* {
+        const uint64_t k = pack_material_key(sig);
+        auto it = keyToRank.find(k);
+        if (it != keyToRank.end()) return &it->second;
+        auto r = build_rank_config(sig);
+        if (!r) return nullptr;
+        keyToSig[k] = sig;
+        auto ins = keyToRank.emplace(k, std::move(*r));
+        return &ins.first->second;
+    };
+
+    std::set<uint64_t> willGenerate;
+    std::set<uint64_t> skippedTargets;
+    std::map<uint64_t, std::string> reusedDepPaths;
+    std::map<uint64_t, int> refCounts;
+    std::map<uint64_t, std::vector<uint64_t>> genChildren;
+    std::queue<uint64_t> expandQ;
+
+    for (const auto& t : targets) {
+        const uint64_t tk = pack_material_key(t);
+        const RankConfig* rk = ensure_rank(t);
+        if (!rk) { error("enum build failed: " + material_name(t)); return 0; }
+        const bool wantDump = keepMainWdl_ && (tk == mainKey_);
+        bool targetNeedDtm = cfg_.want_dtm();
+        if (cfg_.saveDtm == SaveDtmMode::Auto) {
+            const RouteDecision rd = decide_table_route(t, *rk, cfg_, true, 0);
+            targetNeedDtm = rd.effectiveNeedDtm;
+        }
+        std::string existingDtm;
+        if (cfg_.skipExisting && !wantDump && target_complete_on_disk(t, *rk, targetNeedDtm, &existingDtm)) {
+            skippedTargets.insert(tk);
+            if (!existingDtm.empty()) reusedDepPaths[tk] = existingDtm;
+        } else {
+            if (willGenerate.insert(tk).second) expandQ.push(tk);
+        }
+    }
+
+    while (!expandQ.empty()) {
+        const uint64_t uk = expandQ.front();
+        expandQ.pop();
+        const MaterialSignature& usig = keyToSig[uk];
+        const auto children = direct_child_sigs(usig);
+        auto& childKeys = genChildren[uk];
+        for (const auto& csig : children) {
+            const uint64_t ck = pack_material_key(csig);
+            const RankConfig* crk = ensure_rank(csig);
+            if (!crk) { error("enum build failed: " + material_name(csig)); return 0; }
+            childKeys.push_back(ck);
+            ++refCounts[ck];
+
+            if (willGenerate.count(ck)) continue;
+            if (reusedDepPaths.count(ck)) continue;
+
+            // If this child was already a skipped target (e.g., passed in batch with --no-dtm),
+            // verify it also has a valid .lzdtm before reusing it as a dependency!
+            if (cfg_.skipExisting) {
+                const std::string depPath = find_verified_dep_lzdtm(csig, *crk);
+                if (!depPath.empty()) {
+                    reusedDepPaths[ck] = depPath;
+                    // Prune: do NOT recurse into csig's children!
+                    continue;
+                }
+            }
+            // Missing, missing-DTM, or rejected by verification -> must generate (with DTM)!
+            skippedTargets.erase(ck);
+            if (willGenerate.insert(ck).second) expandQ.push(ck);
+        }
+    }
+
+    // Register verified reused dependency paths + exact planned refCounts in DepStore.
+    for (const auto& kv : reusedDepPaths) {
+        if (refCounts[kv.first] > 0) {
+            deps_.register_disk_path(kv.first, kv.second);
+            deps_.set_refcount(kv.first, refCounts[kv.first]);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2: Locality-aware topological scheduling of `willGenerate`
+    //   Keep shared dependencies hot and minimize peak live dependency footprint:
+    //   prefer ready nodes that finish consuming the largest active dependency
+    //   (remaining refCount == 1), then nodes with most hot deps, then smaller N.
+    // -----------------------------------------------------------------------
+    std::map<uint64_t, int> inDeg;
+    std::map<uint64_t, std::vector<uint64_t>> genParents;
+    for (uint64_t uk : willGenerate) inDeg[uk] = 0;
+    for (uint64_t uk : willGenerate) {
+        for (uint64_t ck : genChildren[uk]) {
+            if (willGenerate.count(ck)) {
+                ++inDeg[uk];
+                genParents[ck].push_back(uk);
+            }
+        }
+    }
+
+    std::vector<uint64_t> ready;
+    for (const auto& kv : inDeg) {
+        if (kv.second == 0) ready.push_back(kv.first);
+    }
+
+    std::vector<uint64_t> scheduled;
+    scheduled.reserve(willGenerate.size());
+    std::map<uint64_t, int> simRefs = refCounts;
+    std::set<uint64_t> simHot; // deps already produced or loaded in current wave
+
+    auto dep_bytes_of = [&](uint64_t k) -> uint64_t {
+        const auto& s = keyToSig[k];
+        const auto& r = keyToRank[k];
+        return mul_sat(r.logicalEntryCount, (s.red == s.black ? 2ull : 4ull));
+    };
+
+    while (!ready.empty()) {
+        size_t bestIdx = 0;
+        uint64_t bestFreed = 0;
+        uint64_t bestHotBytes = 0;
+        size_t bestFanout = 0;
+        uint64_t bestN = UINT64_MAX;
+        bool hasBest = false;
+
+        for (size_t i = 0; i < ready.size(); ++i) {
+            const uint64_t uk = ready[i];
+            uint64_t freed = 0;
+            uint64_t hotB = 0;
+            for (uint64_t ck : genChildren[uk]) {
+                const uint64_t cb = dep_bytes_of(ck);
+                if (simHot.count(ck)) hotB += cb;
+                if (simRefs[ck] == 1) freed += cb;
+            }
+            const size_t fanout = genParents[uk].size();
+            const uint64_t n = keyToRank[uk].logicalEntryCount;
+            bool better = !hasBest;
+            if (!better) {
+                if (freed != bestFreed) better = (freed > bestFreed);
+                else if (hotB != bestHotBytes) better = (hotB > bestHotBytes);
+                else if (fanout != bestFanout) better = (fanout > bestFanout);
+                else better = (n < bestN);
+            }
+            if (better) {
+                hasBest = true;
+                bestIdx = i;
+                bestFreed = freed;
+                bestHotBytes = hotB;
+                bestFanout = fanout;
+                bestN = n;
+            }
+        }
+
+        const uint64_t pick = ready[bestIdx];
+        ready.erase(ready.begin() + (ptrdiff_t)bestIdx);
+        scheduled.push_back(pick);
+
+        for (uint64_t ck : genChildren[pick]) {
+            simHot.insert(ck);
+            if (--simRefs[ck] <= 0) simHot.erase(ck);
+        }
+        if (refCounts[pick] > 0) simHot.insert(pick);
+        for (uint64_t pk : genParents[pick]) {
+            if (--inDeg[pk] == 0) ready.push_back(pk);
+        }
+    }
+
+    const size_t reusedDepCount = reusedDepPaths.size();
+    const size_t skippedTargetCount = skippedTargets.size();
+    std::printf("[plan] targets=%zu (skipped=%zu), pruned_deps_reused=%zu, to_generate=%zu\n",
+                targets.size(), skippedTargetCount, reusedDepCount, scheduled.size());
+    std::fflush(stdout);
+
+    if (cfg_.planOnly) {
+        if (!reusedDepPaths.empty()) {
+            std::printf("[plan] reused verified dependencies (subtree pruned):\n");
+            for (const auto& kv : reusedDepPaths) {
+                if (refCounts[kv.first] <= 0) continue;
+                std::printf("  [reuse] %-14s refs=%-2d path=%s\n",
+                            material_name(keyToSig[kv.first]).c_str(),
+                            refCounts[kv.first], kv.second.c_str());
+            }
+        }
+        bool allFeasible = true;
+        std::printf("[plan] generation schedule (%zu tables):\n", scheduled.size());
+        for (size_t idx = 0; idx < scheduled.size(); ++idx) {
+            const uint64_t key = scheduled[idx];
+            const auto& s = keyToSig[key];
+            const auto& rk = keyToRank[key];
+            const int pRefs = refCounts[key];
+            const bool needDtm = cfg_.want_dtm() || (pRefs > 0);
+            const RouteDecision rd = decide_table_route(s, rk, cfg_, needDtm, pRefs);
+            if (!rd.feasible) allFeasible = false;
+            std::string status;
+            if (!rd.feasible) {
+                status = std::string("BLOCKED[") + block_reason_label(rd.blockReason) + "]: " + rd.error;
+            } else {
+                if (rd.usedTightDepCache) status += "[TIGHT-CACHE]";
+                if (rd.backend == SolverMode::PawnSlice && rd.sliceBitmapLayers > 0) {
+                    status += "[SLICE-BM:" + std::to_string(rd.sliceBitmapLayers) + "/" +
+                              std::to_string(rd.sliceBitmapLayers + rd.sliceBucketLayers) + "]";
+                }
+                if (rd.fellBackNoDtm) status += "[AUTO-NO-DTM]";
+                if (status.empty()) status = "OK";
+            }
+            std::printf("  [%zu/%zu] %-14s N=%-14llu refs=%-2d dtm=%d backend=%-8s solve=%lluMiB/%lluMiB depRam=%lluMiB lru=%lluMiB tmp~%lluMiB %s\n",
+                        idx + 1, scheduled.size(), material_name(s).c_str(),
+                        (unsigned long long)rk.logicalEntryCount,
+                        pRefs, (int)rd.effectiveNeedDtm,
+                        solver_mode_label(rd.backend),
+                        (unsigned long long)(rd.estSolveRamBytes >> 20),
+                        (unsigned long long)(rd.solveBudgetBytes >> 20),
+                        (unsigned long long)(rd.depRamBytes >> 20),
+                        (unsigned long long)(rd.depLruBytes >> 20),
+                        (unsigned long long)(rd.estTmpDiskBytes >> 20),
+                        status.c_str());
+        }
+        std::fflush(stdout);
+        return allFeasible ? (int)(skippedTargetCount + scheduled.size()) : 0;
+    }
+
+    int written = (int)skippedTargetCount;
+    for (size_t idx = 0; idx < scheduled.size(); ++idx) {
+        const uint64_t key = scheduled[idx];
+        const auto& s = keyToSig[key];
+        const bool sym = (s.red == s.black);
+        if (!generate_one(s, sym, refCounts[key], idx + 1, scheduled.size())) return 0;
+        deps_.release_children(s);
+        ++written;
+    }
+    return written;
+}
+
+bool Generator::generate_one(const MaterialSignature& sigCanonical, bool symmetric, int parentRefs,
+                             size_t tableIdx, size_t totalTables) {
+    const auto start = std::chrono::steady_clock::now();
+    const std::string name = material_name(sigCanonical);
+    const auto rank = build_rank_config(sigCanonical);
+    if (!rank) { error("enum build failed: " + name); return false; }
+
+    const uint64_t key = pack_material_key(sigCanonical);
+    const bool keepWdl = keepMainWdl_ && (key == mainKey_);
+    std::string err;
+
+    const bool reqNeedDtm = cfg_.want_dtm() || (parentRefs > 0);
+    const RouteDecision rd = decide_table_route(sigCanonical, *rank, cfg_, reqNeedDtm, parentRefs);
+    if (!rd.feasible) {
+        error(rd.error);
+        return false;
+    }
+    if (rd.fellBackNoDtm) {
+        std::printf("[route] %s: rep-DTM exceeds solve budget; SaveDTM=auto falling back to WDL+DTC\n",
+                    name.c_str());
+        std::fflush(stdout);
+    }
+
+    // Dynamically adjust DepStore RAM / LZ4-LRU budgets for this table (no 4 GiB / 1 GiB cap).
+    deps_.reconfigure_budgets(rd.depRamBytes, rd.depLruBytes, cfg_.threads);
+
+    GenConfig tableCfg = cfg_;
+    tableCfg.saveDtm = rd.effectiveNeedDtm ? SaveDtmMode::On : SaveDtmMode::Off;
+    if (rd.usedTightDepCache && tableCfg.depRamMB == 0 && tableCfg.depLruMB == 0) {
+        // Propagate the per-table tight dep-cache budget so PawnSlice/Bitmap/External
+        // recompute the exact same solveBudget that decide_table_route approved.
+        tableCfg.depRamMB = std::max<uint64_t>(1ull, rd.depRamBytes >> 20);
+        tableCfg.depLruMB = std::max<uint64_t>(1ull, rd.depLruBytes >> 20);
+    }
+
+    const char* backend = solver_mode_label(rd.backend);
+    if (prof_enabled()) {
+        std::fprintf(stderr,
+                     "[prof] [%zu/%zu] %s (%llu entries/side%s, backend=%s%s, solveBudget=%lluMiB, depRam=%lluMiB, depLru=%lluMiB)\n",
+                     tableIdx, totalTables, name.c_str(),
+                     (unsigned long long)rank->logicalEntryCount,
+                     symmetric ? ", sym-1stream" : "", backend,
+                     rd.usedTightDepCache ? "+tight-cache" : "",
+                     (unsigned long long)(rd.solveBudgetBytes >> 20),
+                     (unsigned long long)(rd.depRamBytes >> 20),
+                     (unsigned long long)(rd.depLruBytes >> 20));
+        std::fflush(stderr);
+    }
+    prof_mark("table:setup");
+
+    bool ok = false;
+    if (rd.backend == SolverMode::PawnSlice) {
+        ok = run_pawn_slicer(sigCanonical, *rank, tableCfg, deps_, parentRefs, keepWdl, mainWdl_, err);
+    } else if (rd.backend == SolverMode::Bitmap) {
+        ok = run_backend_bitmap(sigCanonical, *rank, tableCfg, deps_, parentRefs, keepWdl, mainWdl_, err);
+    } else if (rd.backend == SolverMode::External) {
+        ok = run_backend_external(sigCanonical, *rank, tableCfg, deps_, parentRefs, keepWdl, mainWdl_, err);
+    } else if (rank->logicalEntryCount <= UINT32_MAX) {
+        ok = symmetric
+            ? run_backend_a<uint32_t, true>(sigCanonical, *rank, tableCfg, deps_, parentRefs, rd.solveBudgetBytes, keepWdl, mainWdl_, err)
+            : run_backend_a<uint32_t, false>(sigCanonical, *rank, tableCfg, deps_, parentRefs, rd.solveBudgetBytes, keepWdl, mainWdl_, err);
+    } else {
+        ok = symmetric
+            ? run_backend_a<uint64_t, true>(sigCanonical, *rank, tableCfg, deps_, parentRefs, rd.solveBudgetBytes, keepWdl, mainWdl_, err)
+            : run_backend_a<uint64_t, false>(sigCanonical, *rank, tableCfg, deps_, parentRefs, rd.solveBudgetBytes, keepWdl, mainWdl_, err);
+    }
+    if (!ok) {
+        error(err.empty() ? ("solve failed: " + name) : err);
+        return false;
+    }
+
+    prof_mark("table:write");
+    if (prof_enabled()) {
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::fprintf(stderr, "[prof] table-total %s %.3f s\n", name.c_str(), sec);
+        std::fflush(stderr);
+    }
+    return true;
+}
+
+void Generator::dump_wdl_planes(const char* prefix) const {
+    for (int s = 0; s < 2; ++s) {
+        if (mainWdl_[s].empty()) continue;
+        char path[512];
+        std::snprintf(path, sizeof path, "%s.s%d", prefix, s);
+        FILE* f = std::fopen(path, "wb");
+        if (!f) continue;
+        std::fwrite(mainWdl_[s].data(), 1, mainWdl_[s].size(), f);
+        std::fclose(f);
+    }
+}
+
+} // namespace xq
