@@ -352,7 +352,8 @@ bool write_lzw_stream(const std::string& path,
                       const bool streamEmpty[2], const BlockProducer& producer,
                       uint32_t aux, int threads,
                       const int8_t streamConst[2],
-                      const std::vector<size_t>* byteStrides) {
+                      const std::vector<size_t>* byteStrides,
+                      bool fastMode) {
     constexpr uint32_t kBlockBytes = 0x10000; // 64 KiB
     const uint64_t totalBytes = (totalPositions + 3) / 4;
 
@@ -411,9 +412,9 @@ bool write_lzw_stream(const std::string& path,
         const uint32_t batchCap = (uint32_t)std::min<int>(std::max(nThreads * 4, 32), 128);
         const int maxWorkers = (int)std::min<uint32_t>(pl.numBlocks, (uint32_t)nThreads);
 
-        // Train per-stream <= 32 KiB LZ4 preset dictionary on large streams.
+        // Train per-stream <= 32 KiB LZ4 preset dictionary on large streams (skipped in fastMode).
         Lz4HcDict streamDict;
-        if (pl.numBlocks >= kLzwMinDictBlocks) {
+        if (!fastMode && pl.numBlocks >= kLzwMinDictBlocks) {
             const uint32_t sampleCount = std::min<uint32_t>(pl.numBlocks, 128u);
             std::vector<uint32_t> sampleIdx(sampleCount);
             for (uint32_t i = 0; i < sampleCount; ++i) {
@@ -463,11 +464,13 @@ bool write_lzw_stream(const std::string& path,
             encoders[tid].reset(new Lz4HcEncoder());
             rawBufs[tid].resize(kBlockBytes);
             outABufs[tid].resize(kBlockBytes);
-            outZBufs[tid].resize(kBlockBytes);
-            outCBufs[tid].resize(kBlockBytes);
-            outBBufs[tid].resize(kBlockBytes);
-            lmBufs[tid].resize(kBlockBytes);
-            mergedStrideBufs[tid].reserve(16);
+            if (!fastMode) {
+                outZBufs[tid].resize(kBlockBytes);
+                outCBufs[tid].resize(kBlockBytes);
+                outBBufs[tid].resize(kBlockBytes);
+                lmBufs[tid].resize(kBlockBytes);
+                mergedStrideBufs[tid].reserve(16);
+            }
         }
         std::vector<std::vector<uint8_t>> batchOut(batchCap);
 
@@ -485,6 +488,7 @@ bool write_lzw_stream(const std::string& path,
                 auto& lmScratch = lmBufs[tid];
                 auto& compAlt = compAltBufs[tid];
                 auto& mergedStrides = mergedStrideBufs[tid];
+                constexpr int kFastLevel = 6;   // Fast LZ4HC hash-chain pass (single-fill --lzw-fast)
                 constexpr int kFinalLevel = 12; // LZ4HC_CLEVEL_MAX (exact 18.2 optimal parser)
                 constexpr int kRankLevel = 10;  // LZ4HC_CLEVEL_OPT_MIN (~25x faster opt parser for ranking)
                 auto compress_or_zero = [&](const uint8_t* src, size_t len,
@@ -499,6 +503,10 @@ bool write_lzw_stream(const std::string& path,
                                              : (size_t)kBlockBytes;
                     producer(s, b, raw.data(), inLen);
                     const bool hasDc = smooth_wdl_block_byte_aligned(raw.data(), inLen, outA.data());
+                    if (fastMode) {
+                        compress_or_zero(outA.data(), inLen, batchOut[k], kFastLevel);
+                        continue;
+                    }
                     const uint8_t* bestFinal = outA.data();
                     if (hasDc) {
                         compress_or_zero(outA.data(), inLen, batchOut[k], kRankLevel);
@@ -669,6 +677,7 @@ struct LzwStreamWriter::Impl {
     int nThreads = 1;
     bool useTempFile = false;
     bool useStride = false;
+    bool fastMode = false;
     std::vector<size_t> strides;
     std::vector<uint8_t> zeroFullComp;
     StreamPlan plan[2];
@@ -724,7 +733,7 @@ struct LzwStreamWriter::Impl {
         const size_t cnt = batchCount;
         if (!dictTried) {
             dictTried = true;
-            if (pl.numBlocks >= kLzwMinDictBlocks && cnt >= kLzwMinDictBlocks) {
+            if (!fastMode && pl.numBlocks >= kLzwMinDictBlocks && cnt >= kLzwMinDictBlocks) {
                 constexpr size_t kSampleN = kLzwMinDictBlocks; // fixed 32 for thread-count determinism
                 std::vector<std::vector<uint8_t>> smoothed(kSampleN);
                 const int sWorkers = (int)std::min<size_t>(kSampleN, (size_t)nThreads);
@@ -762,11 +771,13 @@ struct LzwStreamWriter::Impl {
             for (int tid = oldN; tid < workers; ++tid) {
                 encoders[tid].reset(new Lz4HcEncoder());
                 outABufs[tid].resize(kBlockBytes);
-                outZBufs[tid].resize(kBlockBytes);
-                outCBufs[tid].resize(kBlockBytes);
-                outBBufs[tid].resize(kBlockBytes);
-                lmBufs[tid].resize(kBlockBytes);
-                mergedStrideBufs[tid].reserve(16);
+                if (!fastMode) {
+                    outZBufs[tid].resize(kBlockBytes);
+                    outCBufs[tid].resize(kBlockBytes);
+                    outBBufs[tid].resize(kBlockBytes);
+                    lmBufs[tid].resize(kBlockBytes);
+                    mergedStrideBufs[tid].reserve(16);
+                }
             }
         }
         if (batchOut.size() < cnt) batchOut.resize(cnt);
@@ -780,6 +791,7 @@ struct LzwStreamWriter::Impl {
             auto& lmScratch = lmBufs[tid];
             auto& compAlt = compAltBufs[tid];
             auto& mergedStrides = mergedStrideBufs[tid];
+            constexpr int kFastLevel = 6;   // Fast LZ4HC hash-chain pass (--lzw-fast)
             constexpr int kFinalLevel = 12; // LZ4HC_CLEVEL_MAX
             constexpr int kRankLevel = 10;  // LZ4HC_CLEVEL_OPT_MIN
             auto compress_or_zero = [&](const uint8_t* src, size_t len,
@@ -791,6 +803,10 @@ struct LzwStreamWriter::Impl {
                 const uint8_t* raw = batchRaw[k].data();
                 const size_t inLen = batchLen[k];
                 const bool hasDc = smooth_wdl_block_byte_aligned(raw, inLen, outA.data());
+                if (fastMode) {
+                    compress_or_zero(outA.data(), inLen, batchOut[k], kFastLevel);
+                    continue;
+                }
                 const uint8_t* bestFinal = outA.data();
                 if (hasDc) {
                     compress_or_zero(outA.data(), inLen, batchOut[k], kRankLevel);
@@ -850,7 +866,8 @@ LzwStreamWriter::LzwStreamWriter() : impl_(new Impl()) {}
 LzwStreamWriter::~LzwStreamWriter() = default;
 
 bool LzwStreamWriter::init(const std::string& path, uint64_t totalPositions, unsigned mirrorCount,
-                           uint32_t aux, int threads, const std::vector<size_t>* byteStrides) {
+                           uint32_t aux, int threads, const std::vector<size_t>* byteStrides,
+                           bool fastMode) {
     auto& I = *impl_;
     I.cleanup();
     I.path = path;
@@ -862,6 +879,7 @@ bool LzwStreamWriter::init(const std::string& path, uint64_t totalPositions, uns
     I.useTempFile = I.totalBytes > (64ull << 20);
     I.strides = byteStrides ? *byteStrides : std::vector<size_t>{};
     I.useStride = !I.strides.empty();
+    I.fastMode = fastMode;
     I.batchCap = (uint32_t)std::max(I.nThreads * 4, 32);
     I.batchRaw.resize(I.batchCap);
     for (auto& v : I.batchRaw) v.resize(Impl::kBlockBytes);
@@ -1074,6 +1092,28 @@ bool write_lzw(const std::string& path,
 // ---------------------------------------------------------------------------
 // .lzdtc / .lzdtm (streaming, per-thread reusable LZMA encoder, zero-block dedup)
 // ---------------------------------------------------------------------------
+namespace {
+// Process-wide lazy cache for a compressed full 1 MiB all-zero LZMA block
+// (fixed kLzdtProps => 100% deterministic and thread-safe; avoids re-allocating a
+// 10.5 MiB LzmaRefEncoder and compressing 1 MiB of zeros on every small table).
+const std::vector<uint8_t>& cached_lzdt_zero_full_blob() {
+    static std::once_flag once;
+    static std::vector<uint8_t> blob;
+    std::call_once(once, []() {
+        constexpr size_t kBlockSize = 0x100000;
+        std::vector<uint8_t> zeros(kBlockSize, 0);
+        std::vector<uint8_t> comp(kBlockSize + kBlockSize / 8 + 4096);
+        LzmaRefEncoder enc;
+        const size_t n = enc.encode(zeros.data(), kBlockSize, comp.data(), comp.size());
+        if (n > 0 && n + sizeof(kLzdtProps) < 0xFFFFF) {
+            blob.assign(comp.begin(), comp.begin() + n);
+            blob.insert(blob.end(), std::begin(kLzdtProps), std::end(kLzdtProps));
+        }
+    });
+    return blob;
+}
+} // namespace
+
 bool write_lzdt_stream(const std::string& path, uint32_t magic,
                        uint64_t entriesPerStream, unsigned mirrorCount,
                        const bool streamEmpty[2], const BlockProducer& producer,
@@ -1109,20 +1149,16 @@ bool write_lzdt_stream(const std::string& path, uint32_t magic,
         if (!plan[s].empty) hdrSize += size_t(plan[s].numBlocks) * 8;
     const size_t paddedHdrSize = (hdrSize + 63) & ~size_t(63);
 
-    // Pre-compress an all-zero full 1 MiB block once (exact byte-identical dedup).
-    std::vector<uint8_t> zeroFullBlob;
-    bool hasAnyActive = false;
-    for (unsigned s = 0; s < mirrorCount; ++s) if (!plan[s].empty) hasAnyActive = true;
-    if (hasAnyActive) {
-        std::vector<uint8_t> zeros(kBlockSize, 0);
-        std::vector<uint8_t> comp(kBlockSize + kBlockSize / 8 + 4096);
-        LzmaRefEncoder enc;
-        const size_t n = enc.encode(zeros.data(), kBlockSize, comp.data(), comp.size());
-        if (n > 0 && n + sizeof(kLzdtProps) < 0xFFFFF) {
-            zeroFullBlob.assign(comp.begin(), comp.begin() + n);
-            zeroFullBlob.insert(zeroFullBlob.end(), std::begin(kLzdtProps), std::end(kLzdtProps));
+    // Lazily fetch the cached all-zero full 1 MiB LZMA block ONLY if at least one
+    // active stream actually has a full 1 MiB block (saves ~30 ms per small table).
+    bool hasFullBlock = false;
+    for (unsigned s = 0; s < mirrorCount; ++s) {
+        if (!plan[s].empty && (plan[s].numBlocks > 1 || plan[s].tailRem == kBlockSize)) {
+            hasFullBlock = true;
+            break;
         }
     }
+    const std::vector<uint8_t>* zeroFullBlobPtr = hasFullBlock ? &cached_lzdt_zero_full_blob() : nullptr;
 
     FILE* f = std::fopen(path.c_str(), "w+b");
     if (!f) return false;
@@ -1161,10 +1197,11 @@ bool write_lzdt_stream(const std::string& path, uint32_t magic,
 
     const int workers = (int)std::min<size_t>(allJobs.size(), (size_t)nThreads);
     // Hard-cap in-flight batch size so high thread counts do not accumulate 2*threads MiB
-    // in batchOut while keeping every worker saturated (16..32 for <=16 workers, workers for >16).
-    const uint32_t batchCap = (uint32_t)std::min<int>(
-        std::max(workers * 2, 16),
-        std::max(workers, 32));
+    // in batchOut (or sequential-merger staging maps) while keeping workers saturated.
+    // Under a tight memory budget (few workers), scale batchCap down proportionally (1 when workers<=1).
+    const int minBatch = (memBudgetBytes > 0) ? (workers <= 1 ? 1 : std::max(workers * 2, 4))
+                                              : std::max(workers * 2, 16);
+    const uint32_t batchCap = (uint32_t)std::min<int>(minBatch, std::max(workers, 32));
     std::vector<std::unique_ptr<LzmaRefEncoder>> encoders(workers);
     std::vector<std::vector<uint8_t>> rawBufs(workers);
     std::vector<std::vector<uint8_t>> compBufs(workers);
@@ -1205,8 +1242,9 @@ bool write_lzdt_stream(const std::string& path, uint32_t magic,
             for (size_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < cnt;) {
                 const Job& j = allJobs[base + k];
                 producer(j.s, j.b, raw.data(), j.len);
-                if (j.len == kBlockSize && !zeroFullBlob.empty() && is_all_zero(raw.data(), j.len)) {
-                    batchOut[k] = zeroFullBlob;
+                if (j.len == kBlockSize && zeroFullBlobPtr && !zeroFullBlobPtr->empty() &&
+                    is_all_zero(raw.data(), j.len)) {
+                    batchOut[k] = *zeroFullBlobPtr;
                     continue;
                 }
                 const size_t n0 = enc.encode(raw.data(), j.len, comp.data(), comp.size());

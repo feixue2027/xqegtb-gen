@@ -3609,7 +3609,7 @@ bool run_pawn_slicer(const MaterialSignature& sig, const RankConfig& cfg,
     FILE* validTmpF[2] = {nullptr, nullptr};
 
     LzwStreamWriter lzwWriter;
-    if (!lzwWriter.init("sjk/" + name + ".lzw", count, streamCount, auxKey, threads, &wdlStrides)) {
+    if (!lzwWriter.init("sjk/" + name + ".lzw", count, streamCount, auxKey, threads, &wdlStrides, genCfg.lzwFast)) {
         errOut = "pawn slice init .lzw writer failed"; return false;
     }
     if (keepWdl) {
@@ -3805,6 +3805,12 @@ bool run_pawn_slicer(const MaterialSignature& sig, const RankConfig& cfg,
         // Small staging map for out-of-order parallel worker requests within a batch
         std::map<uint64_t, std::vector<uint8_t>> staged;
         constexpr size_t kBlkBytes = 0x100000;
+        const uint64_t liveDtcBytes = deps.ram_used_bytes()
+            + (gValid[0].empty() ? 0ull : ((count + 7) / 8) * streamCount)
+            + (gWdl[0].empty() ? 0ull : ((count + 3) / 4) * streamCount)
+            + uint64_t(part.redSlices.size()) * (32ull << 10)
+            + uint64_t(streamCount) * part.stride4 * sizeof(uint16_t);
+        const uint64_t dtcCompBudget = calc_compress_mem_budget(totalBytes, liveDtcBytes);
         const bool ok = write_lzdt_stream(
             "cjk/" + name + ".lzdtc", 0xB19122DEu, count, streamCount, dtcEmpty,
             [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
@@ -3828,7 +3834,8 @@ bool run_pawn_slicer(const MaterialSignature& sig, const RankConfig& cfg,
                 mergers[s]->read_next(reinterpret_cast<uint16_t*>(dst), len / 2);
             },
             auxKey, threads, globalExpand127 ? 1 : 0,
-            make_valid_prod(), genCfg.packInvalidDist ? &u16Strides : nullptr);
+            make_valid_prod(), genCfg.packInvalidDist ? &u16Strides : nullptr,
+            dtcCompBudget);
         if (!ok || !write_file_simple("cjk/" + name + ".info", build_stat_block(dtcStat))) {
             for (unsigned s = 0; s < streamCount; ++s) {
                 if (validReadF[s]) std::fclose(validReadF[s]);
@@ -3902,8 +3909,16 @@ bool run_pawn_slicer(const MaterialSignature& sig, const RankConfig& cfg,
             return (uint8_t)((gWdl[s][i >> 2] >> ((i & 3) * 2)) & 3u);
         };
 
+        const uint64_t bmBytes = (count + 7) / 8;
+        const uint64_t stage5TableBytes =
+            count * sizeof(uint16_t) * kStreams +
+            ((count + 3) / 4) * kStreams +
+            (foldedValid ? 0ull : bmBytes * kStreams) +
+            bmBytes * (uint64_t)(kStreams + 2);
+        const uint64_t remDegBudget = calc_rep_dtm_remdeg_budget(
+            solveBudget, totalBytes, deps.ram_used_bytes(), stage5TableBytes);
         if (!seed_repetition_dtm_from_wdl_fn(dtmLayout, isValidFn, wdlClassFn, dtm, sym,
-                                             genCfg.thinkDoubleChase, fastCap, dtmThreads)) {
+                                             genCfg.thinkDoubleChase, fastCap, dtmThreads, remDegBudget)) {
             errOut = "pawn slice repetition DTM seed failed: " + name; return false;
         }
         gWdl[0].reset(); gWdl[1].reset();
@@ -3983,6 +3998,10 @@ bool run_pawn_slicer(const MaterialSignature& sig, const RankConfig& cfg,
             for (uint64_t i = 0; i < count; ++i) if (p[i]) { dtmEmpty[s] = false; break; }
         }
         constexpr size_t kLzdtBlock = 0x100000;
+        const uint64_t liveRepDtmBytes = deps.ram_used_bytes()
+            + count * sizeof(uint16_t) * kStreams
+            + (gValid[0].empty() ? 0ull : ((count + 7) / 8) * kStreams);
+        const uint64_t repDtmCompBudget = calc_compress_mem_budget(totalBytes, liveRepDtmBytes);
         if (!write_lzdt_stream(
                 dtmPath, 0xC7B382A6u, count, streamCount, dtmEmpty,
                 [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
@@ -3990,7 +4009,8 @@ bool run_pawn_slicer(const MaterialSignature& sig, const RankConfig& cfg,
                     std::memcpy(dst, base + uint64_t(b) * kLzdtBlock, len);
                 },
                 auxKey, genCfg.threads, 0,
-                make_valid_prod(), genCfg.packInvalidDist ? &u16Strides : nullptr) ||
+                make_valid_prod(), genCfg.packInvalidDist ? &u16Strides : nullptr,
+                repDtmCompBudget) ||
             !write_file_simple("dtm/" + name + ".info", build_stat_block(dtmStat))) {
             errOut = "pawn slice rep write .lzdtm failed: " + name; return false;
         }
@@ -4063,6 +4083,10 @@ bool run_pawn_slicer(const MaterialSignature& sig, const RankConfig& cfg,
         uint32_t nextExpected[2] = {0, 0};
         std::map<uint64_t, std::vector<uint8_t>> staged;
         constexpr size_t kBlkBytes = 0x100000;
+        const uint64_t liveDtmBytes = deps.ram_used_bytes()
+            + uint64_t(part.redSlices.size()) * (32ull << 10)
+            + uint64_t(streamCount) * part.stride4 * sizeof(uint16_t);
+        const uint64_t dtmCompBudget = calc_compress_mem_budget(totalBytes, liveDtmBytes);
         const bool ok = write_lzdt_stream(
             dtmPath, 0xC7B382A6u, count, streamCount, dtmEmpty,
             [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
@@ -4086,7 +4110,8 @@ bool run_pawn_slicer(const MaterialSignature& sig, const RankConfig& cfg,
                 mergers[s]->read_next(reinterpret_cast<uint16_t*>(dst), len / 2);
             },
             auxKey, threads, 0,
-            make_valid_prod(), genCfg.packInvalidDist ? &u16Strides : nullptr);
+            make_valid_prod(), genCfg.packInvalidDist ? &u16Strides : nullptr,
+            dtmCompBudget);
         for (unsigned s = 0; s < streamCount; ++s) {
             if (validReadF[s]) std::fclose(validReadF[s]);
             if (!validTmpPath[s].empty()) std::remove(validTmpPath[s].c_str());

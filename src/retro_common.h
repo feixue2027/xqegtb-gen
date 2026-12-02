@@ -210,6 +210,10 @@ struct RetroLayout {
     uint8_t activeGroups[10] = {};
     uint8_t sideGroupCount[2] = {};
     uint8_t sideGroups[2][5] = {};
+    uint8_t chaseGroupCount[2] = {};
+    uint8_t chaseGroups[2][5] = {};
+    bool canSideChase[2] = {false, false};
+    bool sideHasChaseableVictim[2] = {false, false};
     uint8_t pivotGroup = 0;
     uint16_t pivotCanonical = 0;
     Group group[10];
@@ -225,11 +229,25 @@ struct RetroLayout {
         pivotGroup = cfg.pivotGroup;
         pivotCanonical = cfg.desc[pivotGroup] ? cfg.desc[pivotGroup]->canonicalCount : 0;
         sideGroupCount[0] = sideGroupCount[1] = 0;
+        chaseGroupCount[0] = chaseGroupCount[1] = 0;
+        canSideChase[0] = canSideChase[1] = false;
+        sideHasChaseableVictim[0] = sideHasChaseableVictim[1] = false;
         for (uint8_t i = 0; i < activeCount; ++i) {
             const uint8_t id = cfg.activeGroups[i];
             activeGroups[i] = id;
             const uint8_t sd = (id >= 5) ? kBlack : kRed;
             sideGroups[sd][sideGroupCount[sd]++] = id;
+            const GroupDesc& d0 = *cfg.desc[id];
+            bool grpCanChase = false;
+            for (int k = 0; k < d0.pieceCount; ++k) {
+                const uint8_t pt = piece_type(d0.pieceType[k]);
+                if (pt != PT_K) sideHasChaseableVictim[sd] = true;
+                if (pt != PT_K && pt != PT_P) grpCanChase = true;
+            }
+            if (grpCanChase) {
+                chaseGroups[sd][chaseGroupCount[sd]++] = id;
+                canSideChase[sd] = true;
+            }
         }
 
         const auto& lut = CompactLut::instance();
@@ -555,6 +573,105 @@ struct RetroLayout {
             if (n < cap) out[n++] = make_move(from, to);
         });
         return n;
+    }
+
+    // Fast chase-capture-only enumerator directly from decoded Position `p`:
+    // visits ONLY active non-King/non-Pawn groups of `side`, generates ZERO quiet
+    // moves, skips King victims and uncrossed Pawn victims, and emits (from, to)
+    // ready for `has_chase_capture_on(p.board, from, to)`.
+    template<class Emit>
+    inline void for_each_chase_cap_pos(const Position& p, int side, Emit&& emit) const {
+        if (!canSideChase[side]) return;
+        const Geo& g = geo();
+        const uint8_t* sqArr = p.board.sq;
+        const int enemy = side ^ 1;
+        const uint8_t gc = chaseGroupCount[side];
+        auto try_emit = [&](int from, int to, uint8_t cap) {
+            if (side_of(cap) != enemy) return;
+            const uint8_t vt = piece_type(cap);
+            if (vt == PT_K) return;
+            if (vt == PT_P && !g.pawnCrossed[enemy][to]) return;
+            emit(from, to);
+        };
+        for (uint8_t gi = 0; gi < gc; ++gi) {
+            const uint8_t grp = chaseGroups[side][gi];
+            const Group& gr = group[grp];
+            const uint8_t* sqs = gr.sqs[p.rank[grp]].sq;
+            const uint8_t n = gr.pieceCount;
+            for (uint8_t slot = 0; slot < n; ++slot) {
+                const uint8_t t = piece_type(gr.pieceType[slot]);
+                if (t == PT_K || t == PT_P) continue;
+                const int from = sqs[slot];
+                switch (t) {
+                case PT_R: {
+                    for (int d = 0; d < 4; ++d) {
+                        const int len = g.rayLen[from][d];
+                        const int* ray = g.ray[from][d];
+                        for (int k = 0; k < len; ++k) {
+                            const int to = ray[k];
+                            const uint8_t cap = sqArr[to];
+                            if (!cap) continue;
+                            try_emit(from, to, cap);
+                            break;
+                        }
+                    }
+                    break;
+                }
+                case PT_C: {
+                    for (int d = 0; d < 4; ++d) {
+                        const int len = g.rayLen[from][d];
+                        const int* ray = g.ray[from][d];
+                        bool jumped = false;
+                        for (int k = 0; k < len; ++k) {
+                            const int to = ray[k];
+                            const uint8_t cap = sqArr[to];
+                            if (!cap) continue;
+                            if (!jumped) {
+                                jumped = true;
+                            } else {
+                                try_emit(from, to, cap);
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+                case PT_N: {
+                    const int cnt = g.knightCount[from];
+                    const auto* ks = g.knight[from];
+                    for (int i = 0; i < cnt; ++i) {
+                        if (sqArr[ks[i].leg]) continue;
+                        const int to = ks[i].to;
+                        const uint8_t cap = sqArr[to];
+                        if (cap) try_emit(from, to, cap);
+                    }
+                    break;
+                }
+                case PT_B: {
+                    const int cnt = g.bishopCount[from];
+                    const auto* bs = g.bishop[from];
+                    for (int i = 0; i < cnt; ++i) {
+                        const int to = bs[i].to;
+                        if (!g.bishopTargetOk[side][to] || sqArr[bs[i].eye]) continue;
+                        const uint8_t cap = sqArr[to];
+                        if (cap) try_emit(from, to, cap);
+                    }
+                    break;
+                }
+                case PT_A: {
+                    const int cnt = g.advisorAdjCount[from];
+                    const int* adj = g.advisorAdj[from];
+                    for (int i = 0; i < cnt; ++i) {
+                        const int to = adj[i];
+                        const uint8_t cap = sqArr[to];
+                        if (cap) try_emit(from, to, cap);
+                    }
+                    break;
+                }
+                default: break;
+                }
+            }
+        }
     }
 
     // Legal move enumerator directly from decoded Position `p` (with attackers populated):

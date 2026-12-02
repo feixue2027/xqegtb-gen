@@ -41,12 +41,15 @@ bool write_lzw(const std::string& path,
 //   constant stream; -1 => compressed stream). When null, falls back to streamEmpty.
 // - `byteStrides`: optional mixed-radix byte strides for P1 stride-aware LZ packing
 //   when producer marks illegal/padding 2-bit slots with reserved code 0b11.
+// - `fastMode`: when true, skips dictionary training and multi-candidate ranking,
+//   applying a single deterministic illegal-slot fill and single fast LZ4HC pass.
 bool write_lzw_stream(const std::string& path,
                       uint64_t totalPositions, unsigned mirrorCount,
                       const bool streamEmpty[2], const BlockProducer& producer,
                       uint32_t aux = 0, int threads = 1,
                       const int8_t streamConst[2] = nullptr,
-                      const std::vector<size_t>* byteStrides = nullptr);
+                      const std::vector<size_t>* byteStrides = nullptr,
+                      bool fastMode = false);
 
 // Push-based streaming `.lzw` writer: compresses 64 KiB WDL blocks in parallel
 // on the fly as bytes are pushed during the DTC/stat scan, eliminating raw
@@ -59,7 +62,8 @@ public:
     LzwStreamWriter();
     ~LzwStreamWriter();
     bool init(const std::string& path, uint64_t totalPositions, unsigned mirrorCount,
-              uint32_t aux, int threads, const std::vector<size_t>* byteStrides = nullptr);
+              uint32_t aux, int threads, const std::vector<size_t>* byteStrides = nullptr,
+              bool fastMode = false);
     bool begin_stream(unsigned s);
     bool push_bytes(unsigned s, const uint8_t* data, size_t len);
     // Call after all bytes of stream `s` have been pushed.

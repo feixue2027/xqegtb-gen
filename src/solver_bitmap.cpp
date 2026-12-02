@@ -826,7 +826,8 @@ bool stream_merge_and_write(const RetroLayout& layout,
                             bool keepWdl, std::vector<uint8_t> (&wdlOut)[2],
                             bool packInvalidDist,
                             const std::string& tmpPrefix,
-                            int threads, std::string& errOut) {
+                            int threads, uint64_t compMemBudgetBytes, std::string& errOut,
+                            bool lzwFast = false) {
     const uint64_t count = layout.count;
     const bool sym = layout.symmetric;
     const unsigned streamCount = sym ? 1u : 2u;
@@ -845,7 +846,7 @@ bool stream_merge_and_write(const RetroLayout& layout,
     LzwStreamWriter lzwWriter;
     if (emitLzw) {
         const std::vector<size_t> wdlStrides = compute_wdl_byte_strides(layout.cfg);
-        if (!lzwWriter.init(lzwPath, count, streamCount, auxKey, threads, &wdlStrides)) {
+        if (!lzwWriter.init(lzwPath, count, streamCount, auxKey, threads, &wdlStrides, lzwFast)) {
             errOut = "bitmap init .lzw writer failed"; return false;
         }
         if (keepWdl) {
@@ -1051,7 +1052,8 @@ bool stream_merge_and_write(const RetroLayout& layout,
                                         reinterpret_cast<uint16_t*>(dst), len / 2);
             },
             auxKey, threads, (isDtc && dtcExpand127) ? 1 : 0,
-            validProd, packInvalidDist ? &u16Strides : nullptr);
+            validProd, packInvalidDist ? &u16Strides : nullptr,
+            compMemBudgetBytes);
         if (!ok) { errOut = "bitmap write lzdt failed"; return false; }
         if (!write_file_simple(infoPath, build_stat_block(st))) {
             errOut = "bitmap write .info failed"; return false;
@@ -1189,20 +1191,40 @@ bool run_backend_bitmap(const MaterialSignature& sig, const RankConfig& cfg,
                             const uint16_t code = fast_capture(cap, side ^ 1, p, from, to);
                             if (code == 0 || code == kBlocked) { bm_set(blocked[side].data(), i); break; }
                         }
-                        if (!b.in_check(side)) {
-                            const int nm = gen_chase_escape_candidates(b, side, moves, 256);
-                            bool ms = false;
-                            for (int k = 0; k < nm; ++k) {
-                                uint64_t ch[2]; const int nc = get_child_dual(i, p, moves[k], ch);
-                                for (int q = 0; q < nc; ++q)
-                                    if (is_unres(opp, ch[q])) {
-                                        atomic_u8_or_relaxed(&flagsOpp[ch[q]], 0x44u); // pers 0x1000 + work 0x0100
-                                        ms = true;
+                        if (!layout.in_check(p, p.occupied, side, b.kingPos[side])) {
+                            if (layout.canSideChase[side ^ 1] && layout.sideHasChaseableVictim[side]) {
+                                uint32_t oppChase[64];
+                                int nOppChase = 0;
+                                layout.for_each_chase_cap_pos(p, side ^ 1, [&](int from, int to) {
+                                    if (has_chase_capture_on(b, from, to) && nOppChase < 64)
+                                        oppChase[nOppChase++] = make_move(from, to);
+                                });
+                                if (nOppChase > 0) {
+                                    uint32_t legalQuiet[256];
+                                    int nQuiet = 0;
+                                    layout.for_each_legal_move(
+                                        p, side,
+                                        [](uint8_t, int, int) {},
+                                        [&](uint8_t, uint8_t, int from, int to) {
+                                            if (nQuiet < 256) legalQuiet[nQuiet++] = make_move(from, to);
+                                        });
+                                    const int nm = nQuiet > 0
+                                        ? gen_chase_escape_candidates_fast(b, oppChase, nOppChase, legalQuiet, nQuiet, moves, 256)
+                                        : 0;
+                                    bool ms = false;
+                                    for (int k = 0; k < nm; ++k) {
+                                        uint64_t ch[2]; const int nc = get_child_dual(i, p, moves[k], ch);
+                                        for (int q = 0; q < nc; ++q)
+                                            if (is_unres(opp, ch[q])) {
+                                                atomic_u8_or_relaxed(&flagsOpp[ch[q]], 0x44u); // pers 0x1000 + work 0x0100
+                                                ms = true;
+                                            }
                                     }
-                            }
-                            if (ms) {
-                                atomic_u8_or_relaxed(&flagsSide[i], 0x18u); // pers 0x0400 + work 0x0200
-                                locMarked = true;
+                                    if (ms) {
+                                        atomic_u8_or_relaxed(&flagsSide[i], 0x18u); // pers 0x0400 + work 0x0200
+                                        locMarked = true;
+                                    }
+                                }
                             }
                         } else {
                             const int nm = b.gen_legal(side, moves, 256);
@@ -1759,11 +1781,15 @@ bool run_backend_bitmap(const MaterialSignature& sig, const RankConfig& cfg,
     }
 
     // ---- Phase B2: Stream-merge DTC deltas -> `.lzw` & `.lzdtc` ----
+    const uint64_t totalHashBytes = genCfg.hashMB * (1024ull * 1024ull);
+    const uint64_t bmBytes = (count + 7) / 8;
+    const uint64_t dtcLiveBytes = deps.ram_used_bytes() + bmBytes * (sym ? 3ull : 6ull);
+    const uint64_t dtcCompBudget = calc_compress_mem_budget(totalHashBytes, dtcLiveBytes);
     if (!stream_merge_and_write(
             layout, sig, valid, win, loss, dtcDeltas, true, repRules, dtcLoop, dtcExpand127,
             genCfg.saveDtc, "cjk/" + name + ".lzdtc", 0xB19122DEu, "cjk/" + name + ".info",
             true, "sjk/" + name + ".lzw", keepWdl, wdlOut, genCfg.packInvalidDist,
-            tmpPrefix + "_dtc", threads, errOut)) {
+            tmpPrefix + "_dtc", threads, dtcCompBudget, errOut, genCfg.lzwFast)) {
         return false;
     }
     // Delete all DTC delta temp files immediately!
@@ -1811,8 +1837,13 @@ bool run_backend_bitmap(const MaterialSignature& sig, const RankConfig& cfg,
             return 0u;
         };
 
+        const uint64_t stage5TableBytes =
+            count * sizeof(uint16_t) * kStreams +
+            bmBytes * (uint64_t)(kStreams * 3 + kStreams + 2);
+        const uint64_t remDegBudget = calc_rep_dtm_remdeg_budget(
+            solveBudget, totalHashBytes, deps.ram_used_bytes(), stage5TableBytes);
         if (!seed_repetition_dtm_from_wdl_fn(layout, isValidFn, wdlClassFn, dtm, sym,
-                                             genCfg.thinkDoubleChase, fastCap, threads)) {
+                                             genCfg.thinkDoubleChase, fastCap, threads, remDegBudget)) {
             errOut = "bitmap repetition DTM seed failed"; return false;
         }
         win[0].reset(); win[1].reset();
@@ -1894,6 +1925,10 @@ bool run_backend_bitmap(const MaterialSignature& sig, const RankConfig& cfg,
                     validDst[i] = vPtr[i].load(std::memory_order_relaxed);
             };
         }
+        const uint64_t repDtmLiveBytes = deps.ram_used_bytes()
+            + count * sizeof(uint16_t) * kStreams
+            + (valid[0].empty() ? 0ull : bmBytes * kStreams);
+        const uint64_t repDtmCompBudget = calc_compress_mem_budget(totalHashBytes, repDtmLiveBytes);
         if (!write_lzdt_stream(
                 dtmPath, 0xC7B382A6u, count, streamCount, dtmEmpty,
                 [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
@@ -1901,7 +1936,8 @@ bool run_backend_bitmap(const MaterialSignature& sig, const RankConfig& cfg,
                     std::memcpy(dst, base + uint64_t(b) * kLzdtBlock, len);
                 },
                 material_aux(sig), genCfg.threads, 0,
-                validProd, genCfg.packInvalidDist ? &u16Strides : nullptr) ||
+                validProd, genCfg.packInvalidDist ? &u16Strides : nullptr,
+                repDtmCompBudget) ||
             !write_file_simple("dtm/" + name + ".info", build_stat_block(dtmStat))) {
             errOut = "bitmap rep write .lzdtm failed"; return false;
         }
@@ -1923,11 +1959,13 @@ bool run_backend_bitmap(const MaterialSignature& sig, const RankConfig& cfg,
     if (!dtmOk) return false;
     prof_mark("bm:dtm");
 
+    const uint64_t dtmLiveBytes = deps.ram_used_bytes() + bmBytes * (sym ? 3ull : 6ull);
+    const uint64_t dtmCompBudget = calc_compress_mem_budget(totalHashBytes, dtmLiveBytes);
     if (!stream_merge_and_write(
             layout, sig, valid, win, loss, dtmDeltas, false, false, 0, false,
             true, dtmPath, 0xC7B382A6u, "dtm/" + name + ".info",
             false, "", false, wdlOut, genCfg.packInvalidDist,
-            tmpPrefix + "_dtm", threads, errOut)) {
+            tmpPrefix + "_dtm", threads, dtmCompBudget, errOut)) {
         return false;
     }
     dtmDeltas[0].clear(); dtmDeltas[1].clear();

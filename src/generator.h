@@ -49,6 +49,7 @@ struct GenConfig {
     bool thinkDoubleChase = true;     // mutual-chase detection (genconfig.ini: ThinkDoubleChase)
     bool skipExisting = true;         // skip tables already present on disk / TB_Path
     bool packInvalidDist = false;     // P2: pack illegal slots in .lzdtc/.lzdtm for smaller size
+    bool lzwFast = false;             // fast single-pass .lzw compression (skips dict & multi-candidate search)
     bool sliceBitmap = false;         // use Wu-Beal bitmap solver inside Pawn Slicer slices instead of u16+u8 buckets
     bool planOnly = false;            // dry-run: scan disk/TB_Path, verify deps, print schedule without solving
     bool ignoreDiskCheck = false;     // bypass external temp-disk preflight space check
@@ -160,8 +161,24 @@ bool file_exists_nonempty(const std::string& path);
 bool prof_enabled();
 void prof_mark(const char* tag);
 
+// Compute remaining RAM budget available for the optional N-byte Stage-5 remDeg
+// degree-countdown table in repetition-rule DTM seeding (respects both solveBudget
+// and total Hash budget so low-RAM / giant tables never silently overshoot by N bytes).
+inline uint64_t calc_rep_dtm_remdeg_budget(uint64_t solveBudgetBytes,
+                                           uint64_t totalHashBytes,
+                                           uint64_t liveNonTableBytes,
+                                           uint64_t stage5TableBytes) {
+    const uint64_t solveHeadroom = (solveBudgetBytes > stage5TableBytes)
+        ? (solveBudgetBytes - stage5TableBytes) : 0ull;
+    const uint64_t totalLive = (liveNonTableBytes > UINT64_MAX - stage5TableBytes)
+        ? UINT64_MAX : (liveNonTableBytes + stage5TableBytes);
+    const uint64_t hashHeadroom = (totalHashBytes > totalLive)
+        ? (totalHashBytes - totalLive) : 0ull;
+    return std::min(solveHeadroom, hashHeadroom);
+}
+
 // Shared repetition-rule DTM seeding & refinement entrypoints used by
-// Backend A, Pawn Slicer, and Backend B.
+// Backend A, Pawn Slicer, Backend B, and Backend C.
 bool seed_repetition_dtm_from_wdl_fn(
     const RetroLayout& layout,
     const std::function<bool(int, uint64_t)>& isValid,
@@ -169,7 +186,8 @@ bool seed_repetition_dtm_from_wdl_fn(
     LargeBuf<uint16_t> (&dtm)[2], bool singleStream,
     bool thinkDoubleChase,
     const std::function<uint16_t(uint8_t, int, const RetroLayout::Position&, int, int)>& fastCapture,
-    int threads);
+    int threads,
+    uint64_t remDegBudgetBytes = UINT64_MAX);
 
 bool refine_repetition_dtm_fast(const RetroLayout& layout,
                                 uint16_t* dtmPlanes[2], bool singleStream,

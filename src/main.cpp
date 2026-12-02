@@ -138,6 +138,7 @@ struct Ini {
     uint64_t tmpLimitMB = 0;
     std::string listFile = "autoList.txt";
     bool packInvalidDist = false;
+    bool lzwFast = false;
     bool sliceBitmap = false;
     bool ignoreDiskCheck = false;
     bool force = false;
@@ -186,6 +187,7 @@ Ini read_ini(const char* path) {
         else if ((key == "ignorediskcheck" || key == "ignore_disk_check") && !val.empty()) ini.ignoreDiskCheck = parse_bool_val(val, ini.ignoreDiskCheck);
         else if ((key == "listfile" || key == "autolist") && !val.empty()) ini.listFile = val;
         else if ((key == "packinvalid" || key == "pack_invalid") && !val.empty()) ini.packInvalidDist = parse_bool_val(val, ini.packInvalidDist);
+        else if ((key == "lzwfast" || key == "lzw_fast") && !val.empty()) ini.lzwFast = parse_bool_val(val, ini.lzwFast);
         else if ((key == "slicebitmap" || key == "slice_bitmap") && !val.empty()) ini.sliceBitmap = parse_bool_val(val, ini.sliceBitmap);
         else if (key == "force" && !val.empty()) ini.force = parse_bool_val(val, ini.force);
         else if (key == "tb_path" && !val.empty()) ini.tbPaths.push_back(val);
@@ -242,6 +244,7 @@ int main(int argc, char** argv) {
     const char* referenceExe = nullptr;
     bool skipExisting = !ini.force;
     bool packInvalidDist = ini.packInvalidDist;
+    bool lzwFast = ini.lzwFast;
     bool sliceBitmap = ini.sliceBitmap;
     bool ignoreDiskCheck = ini.ignoreDiskCheck;
     bool planOnly = false;
@@ -265,6 +268,9 @@ int main(int argc, char** argv) {
     if (const char* envPack = std::getenv("XQ_PACK_INVALID")) {
         if (*envPack) packInvalidDist = parse_bool_val(envPack, true);
     }
+    if (const char* envLzwFast = std::getenv("XQ_LZW_FAST")) {
+        if (*envLzwFast) lzwFast = parse_bool_val(envLzwFast, true);
+    }
     if (const char* envSliceBm = std::getenv("XQ_SLICE_BITMAP")) {
         if (*envSliceBm) sliceBitmap = parse_bool_val(envSliceBm, true);
     }
@@ -284,6 +290,8 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--no-force")) skipExisting = true;
         else if (!std::strcmp(argv[i], "--pack-invalid")) packInvalidDist = true;
         else if (!std::strcmp(argv[i], "--no-pack-invalid")) packInvalidDist = false;
+        else if (!std::strcmp(argv[i], "--lzw-fast")) lzwFast = true;
+        else if (!std::strcmp(argv[i], "--no-lzw-fast")) lzwFast = false;
         else if (!std::strcmp(argv[i], "--slice-bitmap")) sliceBitmap = true;
         else if (!std::strcmp(argv[i], "--no-slice-bitmap")) sliceBitmap = false;
         else if (!std::strcmp(argv[i], "--mode") && i + 1 < argc) mode = parse_mode(argv[++i]);
@@ -305,13 +313,13 @@ int main(int argc, char** argv) {
     std::printf("******************************************\n");
     std::printf("Xiangqi EGTB generator (v18.2-compatible rebuild)\n");
     std::printf("******************************************\n");
-    std::printf("Threads=%d Hash=%lluMiB SaveDTC=%d SaveDTM=%s Chase=%d Mode=%s Verify=%s Tmp=%s ShardMB=%llu DepRam=%llu DepLru=%llu PackInvalid=%d SliceBitmap=%d Force=%d TBPaths=%zu%s\n",
+    std::printf("Threads=%d Hash=%lluMiB SaveDTC=%d SaveDTM=%s Chase=%d Mode=%s Verify=%s Tmp=%s ShardMB=%llu DepRam=%llu DepLru=%llu PackInvalid=%d LzwFast=%d SliceBitmap=%d Force=%d TBPaths=%zu%s\n",
                 ini.threads, (unsigned long long)ini.hashMB,
                 (int)ini.saveDtc, save_dtm_name(ini.saveDtm), (int)ini.chase, mode_name(mode),
                 verify_name(verifyExisting),
                 tmpDir.c_str(), (unsigned long long)shardMB,
                 (unsigned long long)depRamMB, (unsigned long long)depLruMB,
-                (int)packInvalidDist, (int)sliceBitmap, (int)(!skipExisting),
+                (int)packInvalidDist, (int)lzwFast, (int)sliceBitmap, (int)(!skipExisting),
                 ini.tbPaths.size(), planOnly ? " [PLAN-ONLY]" : "");
     std::fflush(stdout);
 
@@ -337,6 +345,7 @@ int main(int argc, char** argv) {
     cfg.thinkDoubleChase = ini.chase;
     cfg.skipExisting = skipExisting;
     cfg.packInvalidDist = packInvalidDist;
+    cfg.lzwFast = lzwFast;
     cfg.sliceBitmap = sliceBitmap;
     cfg.planOnly = planOnly;
     cfg.ignoreDiskCheck = ignoreDiskCheck;

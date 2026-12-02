@@ -1275,6 +1275,310 @@ bool external_wu_beal_pass(const RetroLayout& layout,
     return true;
 }
 
+inline uint32_t ext_popcnt64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_popcountll(x);
+#else
+    x -= (x >> 1) & 0x5555555555555555ull;
+    x = (x & 0x3333333333333333ull) + ((x >> 2) & 0x3333333333333333ull);
+    return (uint32_t)((((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0Full) * 0x0101010101010101ull) >> 56);
+#endif
+}
+
+// Per-shard adaptive unresolved index set for external adjudication:
+// - Single disk read per shard in Pass A (in-RAM popcount picks exact mode per shard)
+// - Sparse shard: exact pre-allocated uint32_t local offsets (4 B/item, or uint64_t if shard > 2^32)
+// - Dense shard:  bitmap (0.125 B/slot) + 512-bit (8-word) superblock prefix rank (~0.0156 B/slot) -> O(1) find!
+// - Zero random `select(u)` needed: working queues store `gi`, sequential/parallel scans iterate shards directly.
+struct ShardedUnresolvedSet {
+    enum class Mode : uint8_t { Empty = 0, Sparse32 = 1, Sparse64 = 2, Dense = 3 };
+
+    struct Slice {
+        Mode mode = Mode::Empty;
+        uint64_t start = 0;
+        uint64_t len = 0;
+        size_t baseU = 0;
+        size_t cnt = 0;
+        std::vector<uint32_t> off32;
+        std::vector<uint64_t> off64;
+        unsigned blkShift = 12;
+        std::vector<size_t> blkOff;
+        std::vector<uint64_t> words;
+        std::vector<uint64_t> superRank;
+
+        size_t mem_bytes() const {
+            return off32.size() * sizeof(uint32_t)
+                 + off64.size() * sizeof(uint64_t)
+                 + blkOff.size() * sizeof(size_t)
+                 + words.size() * sizeof(uint64_t)
+                 + superRank.size() * sizeof(uint64_t);
+        }
+    };
+
+    uint64_t totalCount = 0;
+    uint64_t shardEntries = 1;
+    size_t totalUnres = 0;
+    uint32_t denseShards = 0;
+    uint32_t sparseShards = 0;
+    std::vector<Slice> slices;
+
+    void init(uint64_t totalCnt, uint64_t shEntries, uint32_t numShards) {
+        totalCount = totalCnt;
+        shardEntries = std::max<uint64_t>(1, shEntries);
+        totalUnres = 0;
+        denseShards = 0;
+        sparseShards = 0;
+        slices.assign(numShards, Slice{});
+    }
+
+    // Build slice `m` from ALREADY-LOADED shard planes vBuf/wBuf/lBuf (single disk read!).
+    void load_shard_from_planes(uint32_t m, uint64_t shStart, uint64_t shLen, size_t bmBytes,
+                                const uint8_t* vBuf, const uint8_t* wBuf, const uint8_t* lBuf) {
+        Slice& sl = slices[m];
+        sl.start = shStart;
+        sl.len = shLen;
+        sl.baseU = totalUnres;
+        if (shLen == 0) { sl.mode = Mode::Empty; sl.cnt = 0; return; }
+
+        const uint64_t nWords = (shLen + 63) / 64;
+        const unsigned remBits = (unsigned)(shLen & 63u);
+        const uint64_t tailMask = remBits ? ((1ull << remBits) - 1ull) : ~0ull;
+
+        uint64_t cnt = 0;
+        for (uint64_t w = 0; w < nWords; ++w) {
+            uint64_t vw = 0, ww = 0, lw = 0;
+            const size_t boff = (size_t)(w * 8);
+            const size_t rem = std::min<size_t>(8, bmBytes - boff);
+            std::memcpy(&vw, vBuf + boff, rem);
+            if (!vw) continue;
+            std::memcpy(&ww, wBuf + boff, rem);
+            std::memcpy(&lw, lBuf + boff, rem);
+            uint64_t mask = vw & ~(ww | lw);
+            if (w + 1 == nWords) mask &= tailMask;
+            if (mask) cnt += ext_popcnt64(mask);
+        }
+
+        sl.cnt = (size_t)cnt;
+        totalUnres += (size_t)cnt;
+        if (cnt == 0) { sl.mode = Mode::Empty; return; }
+
+        const bool fits32 = (shLen <= (uint64_t)UINT32_MAX + 1ull);
+        const uint64_t denseBytes = nWords * sizeof(uint64_t) + (((nWords + 7) >> 3) + 1) * sizeof(uint64_t);
+        const uint64_t sparseBytes = cnt * (fits32 ? sizeof(uint32_t) : sizeof(uint64_t));
+
+        if (denseBytes <= sparseBytes) {
+            sl.mode = Mode::Dense;
+            ++denseShards;
+            sl.words.assign((size_t)nWords, 0ull);
+            const size_t nSuper = (size_t)((nWords + 7) >> 3);
+            sl.superRank.assign(nSuper + 1, 0ull);
+            uint64_t acc = 0;
+            for (uint64_t w = 0; w < nWords; ++w) {
+                if ((w & 7ull) == 0) sl.superRank[(size_t)(w >> 3)] = acc;
+                uint64_t vw = 0, ww = 0, lw = 0;
+                const size_t boff = (size_t)(w * 8);
+                const size_t rem = std::min<size_t>(8, bmBytes - boff);
+                std::memcpy(&vw, vBuf + boff, rem);
+                if (!vw) continue;
+                std::memcpy(&ww, wBuf + boff, rem);
+                std::memcpy(&lw, lBuf + boff, rem);
+                uint64_t mask = vw & ~(ww | lw);
+                if (w + 1 == nWords) mask &= tailMask;
+                if (mask) {
+                    sl.words[(size_t)w] = mask;
+                    acc += ext_popcnt64(mask);
+                }
+            }
+            sl.superRank[nSuper] = acc;
+        } else {
+            ++sparseShards;
+            const uint64_t maxBlocks = std::min<uint64_t>(1ull << 18, std::max<uint64_t>(256ull, cnt / 8));
+            unsigned sh = 12;
+            while (shLen > 1 && ((shLen - 1) >> sh) >= maxBlocks) ++sh;
+            sl.blkShift = sh;
+            const size_t nBlk = (size_t)(((shLen - 1) >> sh) + 1);
+            sl.blkOff.assign(nBlk + 1, 0);
+
+            if (fits32) {
+                sl.mode = Mode::Sparse32;
+                sl.off32.reserve((size_t)cnt);
+                for (uint64_t w = 0; w < nWords; ++w) {
+                    uint64_t vw = 0, ww = 0, lw = 0;
+                    const size_t boff = (size_t)(w * 8);
+                    const size_t rem = std::min<size_t>(8, bmBytes - boff);
+                    std::memcpy(&vw, vBuf + boff, rem);
+                    if (!vw) continue;
+                    std::memcpy(&ww, wBuf + boff, rem);
+                    std::memcpy(&lw, lBuf + boff, rem);
+                    uint64_t mask = vw & ~(ww | lw);
+                    if (w + 1 == nWords) mask &= tailMask;
+                    const uint64_t base = w * 64;
+                    while (mask) {
+                        const unsigned bit = ctz64(mask);
+                        mask &= mask - 1;
+                        const uint32_t li = (uint32_t)(base + bit);
+                        sl.off32.push_back(li);
+                        ++sl.blkOff[(size_t)(li >> sh) + 1];
+                    }
+                }
+            } else {
+                sl.mode = Mode::Sparse64;
+                sl.off64.reserve((size_t)cnt);
+                for (uint64_t w = 0; w < nWords; ++w) {
+                    uint64_t vw = 0, ww = 0, lw = 0;
+                    const size_t boff = (size_t)(w * 8);
+                    const size_t rem = std::min<size_t>(8, bmBytes - boff);
+                    std::memcpy(&vw, vBuf + boff, rem);
+                    if (!vw) continue;
+                    std::memcpy(&ww, wBuf + boff, rem);
+                    std::memcpy(&lw, lBuf + boff, rem);
+                    uint64_t mask = vw & ~(ww | lw);
+                    if (w + 1 == nWords) mask &= tailMask;
+                    const uint64_t base = w * 64;
+                    while (mask) {
+                        const unsigned bit = ctz64(mask);
+                        mask &= mask - 1;
+                        const uint64_t li = base + bit;
+                        sl.off64.push_back(li);
+                        ++sl.blkOff[(size_t)(li >> sh) + 1];
+                    }
+                }
+            }
+            for (size_t b = 0; b < nBlk; ++b) sl.blkOff[b + 1] += sl.blkOff[b];
+        }
+    }
+
+    inline size_t size() const { return totalUnres; }
+
+    size_t index_mem_bytes() const {
+        size_t total = 0;
+        for (const auto& sl : slices) total += sl.mem_bytes();
+        return total;
+    }
+
+    // O(1) on Dense shards, narrow block binary search on Sparse32/64 shards!
+    inline int64_t find(uint64_t gi) const {
+        if (totalUnres == 0 || gi >= totalCount) return -1;
+        const uint32_t m = (uint32_t)(gi / shardEntries);
+        if (m >= slices.size()) return -1;
+        const Slice& sl = slices[m];
+        if (sl.mode == Mode::Empty) return -1;
+        const uint64_t li = gi - sl.start;
+        if (li >= sl.len) return -1;
+        if (sl.mode == Mode::Dense) {
+            const size_t w = (size_t)(li >> 6);
+            const unsigned b = (unsigned)(li & 63u);
+            const uint64_t word = sl.words[w];
+            if (!((word >> b) & 1ull)) return -1;
+            const size_t blk = w >> 3;
+            uint64_t r = sl.superRank[blk];
+            const size_t wBase = blk << 3;
+            for (size_t j = wBase; j < w; ++j) r += ext_popcnt64(sl.words[j]);
+            const uint64_t mask = (1ull << b) - 1ull;
+            r += ext_popcnt64(word & mask);
+            return (int64_t)(sl.baseU + (size_t)r);
+        }
+        const size_t b = (size_t)(li >> sl.blkShift);
+        size_t l = sl.blkOff[b], r = sl.blkOff[b + 1];
+        if (l == r) return -1;
+        if (sl.mode == Mode::Sparse32) {
+            const uint32_t key = (uint32_t)li;
+            const uint32_t* base = sl.off32.data();
+            while (l < r) {
+                const size_t mid = (l + r) >> 1;
+                if (base[mid] < key) l = mid + 1;
+                else r = mid;
+            }
+            return (l < sl.blkOff[b + 1] && base[l] == key) ? (int64_t)(sl.baseU + l) : -1;
+        }
+        const uint64_t* base = sl.off64.data();
+        while (l < r) {
+            const size_t mid = (l + r) >> 1;
+            if (base[mid] < li) l = mid + 1;
+            else r = mid;
+        }
+        return (l < sl.blkOff[b + 1] && base[l] == li) ? (int64_t)(sl.baseU + l) : -1;
+    }
+
+    template<class Fn>
+    void for_each_in_shard(uint32_t m, Fn&& fn) const {
+        const Slice& sl = slices[m];
+        if (sl.mode == Mode::Empty) return;
+        if (sl.mode == Mode::Dense) {
+            size_t u = sl.baseU;
+            const size_t nw = sl.words.size();
+            for (size_t w = 0; w < nw; ++w) {
+                uint64_t mask = sl.words[w];
+                const uint64_t base = uint64_t(w) * 64;
+                while (mask) {
+                    const unsigned bit = ctz64(mask);
+                    mask &= mask - 1;
+                    fn(base + bit, u++);
+                }
+            }
+        } else if (sl.mode == Mode::Sparse32) {
+            const size_t n = sl.off32.size();
+            for (size_t k = 0; k < n; ++k) fn((uint64_t)sl.off32[k], sl.baseU + k);
+        } else {
+            const size_t n = sl.off64.size();
+            for (size_t k = 0; k < n; ++k) fn(sl.off64[k], sl.baseU + k);
+        }
+    }
+
+    template<class Fn>
+    void for_each_parallel(int threads, Fn&& fn) const {
+        if (totalUnres == 0) return;
+        struct Task { uint32_t m; size_t lo; size_t hi; };
+        std::vector<Task> tasks;
+        for (uint32_t m = 0; m < (uint32_t)slices.size(); ++m) {
+            const Slice& sl = slices[m];
+            if (sl.mode == Mode::Empty) continue;
+            if (sl.mode == Mode::Dense) {
+                const size_t nSuper = sl.superRank.size() - 1;
+                constexpr size_t kSuperChunk = 16; // 16 * 512 = 8192 slots per task
+                for (size_t s0 = 0; s0 < nSuper; s0 += kSuperChunk) {
+                    const size_t s1 = std::min(nSuper, s0 + kSuperChunk);
+                    if (sl.superRank[s1] > sl.superRank[s0]) tasks.push_back({m, s0, s1});
+                }
+            } else {
+                constexpr size_t kSparseChunk = 512;
+                for (size_t k0 = 0; k0 < sl.cnt; k0 += kSparseChunk)
+                    tasks.push_back({m, k0, std::min(sl.cnt, k0 + kSparseChunk)});
+            }
+        }
+        if (tasks.empty()) return;
+        std::atomic<size_t> next{0};
+        const size_t nTasks = tasks.size();
+        const int w = (nTasks > 1) ? std::min(threads, (int)nTasks) : 1;
+        parallel_workers(w, [&](int tid) {
+            for (size_t ti; (ti = next.fetch_add(1, std::memory_order_relaxed)) < nTasks;) {
+                const Task& tk = tasks[ti];
+                const Slice& sl = slices[tk.m];
+                if (sl.mode == Mode::Dense) {
+                    size_t u = sl.baseU + (size_t)sl.superRank[tk.lo];
+                    const size_t wLo = tk.lo << 3;
+                    const size_t wHi = std::min(sl.words.size(), tk.hi << 3);
+                    for (size_t wi = wLo; wi < wHi; ++wi) {
+                        uint64_t mask = sl.words[wi];
+                        const uint64_t base = sl.start + uint64_t(wi) * 64;
+                        while (mask) {
+                            const unsigned bit = ctz64(mask);
+                            mask &= mask - 1;
+                            fn(tid, base + bit, u++);
+                        }
+                    }
+                } else if (sl.mode == Mode::Sparse32) {
+                    for (size_t k = tk.lo; k < tk.hi; ++k)
+                        fn(tid, sl.start + (uint64_t)sl.off32[k], sl.baseU + k);
+                } else {
+                    for (size_t k = tk.lo; k < tk.hi; ++k)
+                        fn(tid, sl.start + sl.off64[k], sl.baseU + k);
+                }
+            }
+        });
+    }
+};
+
 // Compact block-indexed sorted sparse set over global indices (O(log(block)) lookup,
 // zero hash-table overhead, ~8 B per element in the sparse set only).
 struct SortedSparseSet {
@@ -1360,14 +1664,14 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
         return v;
     };
 
-    // ---- Pass A: Extract strictly sorted unresolved indices U from disk shards ----
-    SortedSparseSet unres[kStreams];
+    // ---- Pass A: Extract per-shard adaptive unresolved index U (single disk read per shard!) ----
+    ShardedUnresolvedSet unres[kStreams];
+    for (int s = 0; s < kStreams; ++s) unres[s].init(count, shardEntries, numShards);
     {
         const size_t maxBmBytes = shards[0].bmBytes;
         std::vector<uint8_t> vBuf(maxBmBytes), wBuf(maxBmBytes), lBuf(maxBmBytes);
         for (uint32_t m = 0; m < numShards; ++m) {
             const ShardFile& sh = shards[m];
-            const uint64_t nWords = (sh.len + 63) / 64;
             for (int s = 0; s < kStreams; ++s) {
                 if (!sh.read_plane(s, 0, vBuf.data()) ||
                     !sh.read_plane(s, 1, wBuf.data()) ||
@@ -1375,38 +1679,28 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
                     errOut = "ext sparse adj read shard planes failed";
                     return false;
                 }
-                for (uint64_t w = 0; w < nWords; ++w) {
-                    uint64_t vw = 0, ww = 0, lw = 0;
-                    const size_t boff = (size_t)(w * 8);
-                    const size_t rem = std::min<size_t>(8, sh.bmBytes - boff);
-                    std::memcpy(&vw, vBuf.data() + boff, rem);
-                    if (!vw) continue;
-                    std::memcpy(&ww, wBuf.data() + boff, rem);
-                    std::memcpy(&lw, lBuf.data() + boff, rem);
-                    uint64_t mask = vw & ~(ww | lw);
-                    const uint64_t base = w * 64;
-                    while (mask) {
-                        const unsigned bit = ctz64(mask);
-                        mask &= mask - 1;
-                        const uint64_t li = base + bit;
-                        if (li >= sh.len) break;
-                        unres[s].idx.push_back(sh.start + li);
-                    }
-                }
+                unres[s].load_shard_from_planes(m, sh.start, sh.len, sh.bmBytes,
+                                                vBuf.data(), wBuf.data(), lBuf.data());
             }
         }
     }
     uint64_t totalUnres = 0;
+    size_t totalIdxBytes = 0;
+    uint32_t totalDenseShards = 0, totalSparseShards = 0;
     for (int s = 0; s < kStreams; ++s) {
-        unres[s].build_index(count);
-        totalUnres += unres[s].idx.size();
+        totalUnres += unres[s].size();
+        totalIdxBytes += unres[s].index_mem_bytes();
+        totalDenseShards += unres[s].denseShards;
+        totalSparseShards += unres[s].sparseShards;
     }
     if (prof_enabled()) {
         const double pct = 100.0 * double(totalUnres) / double(count * uint64_t(kStreams));
-        const double mb = double(totalUnres) * 10.0 / (1024.0 * 1024.0);
-        std::fprintf(stderr, "[prof] ext-sparse-adj %s: unresolved=%llu / %llu (%.2f%%, ~%.1f MB sparse state)\n",
+        const double idxMb = double(totalIdxBytes) / (1024.0 * 1024.0);
+        const double stateMb = double(totalUnres) * 2.0 / (1024.0 * 1024.0);
+        std::fprintf(stderr, "[prof] ext-sparse-adj %s: unresolved=%llu / %llu (%.2f%%, dense=%u sparse=%u, idx=%.2f MB + state=%.2f MB)\n",
                      name.c_str(), (unsigned long long)totalUnres,
-                     (unsigned long long)(count * uint64_t(kStreams)), pct, mb);
+                     (unsigned long long)(count * uint64_t(kStreams)), pct,
+                     totalDenseShards, totalSparseShards, idxMb, stateMb);
         std::fflush(stderr);
     }
     if (totalUnres == 0) return true;
@@ -1415,8 +1709,8 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
     // aux bits: 0x01 = blocked (draw capture), 0x02 = resolvedWin (loop>=1), 0x04 = resolvedLoss (loop>=1)
     std::vector<uint8_t> aux[kStreams];
     for (int s = 0; s < kStreams; ++s) {
-        flags[s].assign(unres[s].idx.size(), 0);
-        aux[s].assign(unres[s].idx.size(), 0);
+        flags[s].assign(unres[s].size(), 0);
+        aux[s].assign(unres[s].size(), 0);
     }
 
     // ---- Pass B: Mark draw-capture `blocked`, initial Mode 5 candidates, and collect 1-ply direct-win queries ----
@@ -1430,51 +1724,71 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
     bool anyMarked = false;
     for (int side = 0; side < kStreams; ++side) {
         const int opp = SingleStream ? 0 : (side ^ 1);
-        const size_t nU = unres[side].idx.size();
+        const size_t nU = unres[side].size();
         if (nU == 0) continue;
         std::vector<std::vector<uint64_t>> markChase(threads), markCheck(threads);
-        std::atomic<size_t> next{0};
+        std::vector<std::vector<std::vector<uint64_t>>> perThreadDwQ(threads);
+        for (int t = 0; t < threads; ++t) perThreadDwQ[t].resize(numShards);
         std::mutex qMtx;
-        parallel_workers(threads, [&](int tid) {
+        unres[side].for_each_parallel(threads, [&](int tid, uint64_t gi, size_t u) {
             auto& outC = markChase[tid];
             auto& outK = markCheck[tid];
-            std::vector<std::vector<uint64_t>> locDwQ(numShards);
-            constexpr size_t batch = 512;
-            for (size_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < nU;) {
-                const size_t stop = std::min(nU, start + batch);
-                for (size_t u = start; u < stop; ++u) {
-                    const uint64_t gi = unres[side].idx[u];
-                    RetroLayout::Position p;
-                    layout.decode<true>(gi, p);
-                    const Board& b = p.board;
-                    uint32_t moves[256];
-                    const int nmAll = b.gen_pseudo(side, moves, 256);
-                    bool isBlocked = false;
-                    for (int k = 0; k < nmAll; ++k) {
-                        const uint32_t mv = moves[k];
-                        const int from = move_from(mv), to = move_to(mv);
-                        const uint8_t cap = b.sq[to];
-                        Squares after = p.occupied;
-                        after.toggle(from);
-                        if (!cap) after.toggle(to);
-                        const int king = (piece_type(b.sq[from]) == QK) ? to : b.kingPos[side];
-                        if (layout.in_check(p, after, side, king, cap ? to : -1)) continue;
-                        if (cap) {
-                            if (!isBlocked) {
-                                const uint16_t code = fast_capture(cap, side ^ 1, p, from, to);
-                                if (code == 0 || code == kBlocked) isBlocked = true;
-                            }
-                        } else {
-                            const uint64_t ch = get_child(gi, p, mv);
-                            if (ch < count && unres[opp].find(ch) < 0) {
-                                locDwQ[shard_of(ch)].push_back(ch);
-                            }
+            auto& locDwQ = perThreadDwQ[tid];
+            RetroLayout::Position p;
+            layout.decode<true>(gi, p);
+            const Board& b = p.board;
+            uint32_t moves[256];
+            const int nmAll = b.gen_pseudo(side, moves, 256);
+            bool isBlocked = false;
+            for (int k = 0; k < nmAll; ++k) {
+                const uint32_t mv = moves[k];
+                const int from = move_from(mv), to = move_to(mv);
+                const uint8_t cap = b.sq[to];
+                Squares after = p.occupied;
+                after.toggle(from);
+                if (!cap) after.toggle(to);
+                const int king = (piece_type(b.sq[from]) == QK) ? to : b.kingPos[side];
+                if (layout.in_check(p, after, side, king, cap ? to : -1)) continue;
+                if (cap) {
+                    if (!isBlocked) {
+                        const uint16_t code = fast_capture(cap, side ^ 1, p, from, to);
+                        if (code == 0 || code == kBlocked) isBlocked = true;
+                    }
+                } else {
+                    const uint64_t ch = get_child(gi, p, mv);
+                    if (ch < count && unres[opp].find(ch) < 0) {
+                        const uint32_t pm = shard_of(ch);
+                        locDwQ[pm].push_back(ch);
+                        if (locDwQ[pm].size() >= 8192) {
+                            std::lock_guard<std::mutex> lk(qMtx);
+                            dwQuery[opp][pm].push_many(locDwQ[pm].data(), locDwQ[pm].size());
+                            locDwQ[pm].clear();
                         }
                     }
-                    if (isBlocked) aux[side][u] |= 0x01u;
+                }
+            }
+            if (isBlocked) aux[side][u] |= 0x01u;
 
-                    if (!b.in_check(side)) {
-                        const int nm = gen_chase_escape_candidates(b, side, moves, 256);
+            if (!layout.in_check(p, p.occupied, side, b.kingPos[side])) {
+                if (layout.canSideChase[side ^ 1] && layout.sideHasChaseableVictim[side]) {
+                    uint32_t oppChase[64];
+                    int nOppChase = 0;
+                    layout.for_each_chase_cap_pos(p, side ^ 1, [&](int from, int to) {
+                        if (has_chase_capture_on(b, from, to) && nOppChase < 64)
+                            oppChase[nOppChase++] = make_move(from, to);
+                    });
+                    if (nOppChase > 0) {
+                        uint32_t legalQuiet[256];
+                        int nQuiet = 0;
+                        layout.for_each_legal_move(
+                            p, side,
+                            [](uint8_t, int, int) {},
+                            [&](uint8_t, uint8_t, int from, int to) {
+                                if (nQuiet < 256) legalQuiet[nQuiet++] = make_move(from, to);
+                            });
+                        const int nm = nQuiet > 0
+                            ? gen_chase_escape_candidates_fast(b, oppChase, nOppChase, legalQuiet, nQuiet, moves, 256)
+                            : 0;
                         bool ms = false;
                         for (int k = 0; k < nm; ++k) {
                             uint64_t ch[2];
@@ -1485,36 +1799,28 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
                             }
                         }
                         if (ms) flags[side][u] |= 0x18u; // pers 0x0400 + work 0x0200
-                    } else {
-                        const int nm = b.gen_legal(side, moves, 256);
-                        bool ms = false;
-                        for (int k = 0; k < nm; ++k) {
-                            if (b.sq[move_to(moves[k])]) continue;
-                            uint64_t ch[2];
-                            const int nc = get_child_dual(gi, p, moves[k], ch);
-                            for (int q = 0; q < nc; ++q) {
-                                const int64_t cu = unres[opp].find(ch[q]);
-                                if (cu >= 0) { outK.push_back((uint64_t)cu); ms = true; }
-                            }
-                        }
-                        if (ms) flags[side][u] |= 0x22u; // pers 0x0800 + work 0x0080
                     }
                 }
-                // Periodically flush query buckets to keep per-thread RAM bounded
-                for (uint32_t pm = 0; pm < numShards; ++pm) {
-                    if (locDwQ[pm].size() >= 8192) {
-                        std::lock_guard<std::mutex> lk(qMtx);
-                        dwQuery[opp][pm].push_many(locDwQ[pm].data(), locDwQ[pm].size());
-                        locDwQ[pm].clear();
+            } else {
+                const int nm = b.gen_legal(side, moves, 256);
+                bool ms = false;
+                for (int k = 0; k < nm; ++k) {
+                    if (b.sq[move_to(moves[k])]) continue;
+                    uint64_t ch[2];
+                    const int nc = get_child_dual(gi, p, moves[k], ch);
+                    for (int q = 0; q < nc; ++q) {
+                        const int64_t cu = unres[opp].find(ch[q]);
+                        if (cu >= 0) { outK.push_back((uint64_t)cu); ms = true; }
                     }
                 }
-            }
-            std::lock_guard<std::mutex> lk(qMtx);
-            for (uint32_t pm = 0; pm < numShards; ++pm) {
-                if (!locDwQ[pm].empty()) dwQuery[opp][pm].push_many(locDwQ[pm].data(), locDwQ[pm].size());
+                if (ms) flags[side][u] |= 0x22u; // pers 0x0800 + work 0x0080
             }
         });
         for (int t = 0; t < threads; ++t) {
+            for (uint32_t pm = 0; pm < numShards; ++pm) {
+                if (!perThreadDwQ[t][pm].empty())
+                    dwQuery[opp][pm].push_many(perThreadDwQ[t][pm].data(), perThreadDwQ[t][pm].size());
+            }
             if (!markChase[t].empty() || !markCheck[t].empty()) anyMarked = true;
             for (uint64_t cu : markChase[t]) flags[opp][(size_t)cu] |= 0x44u; // pers 0x1000 + work 0x0100
             for (uint64_t cu : markCheck[t]) flags[opp][(size_t)cu] |= 0x81u; // pers 0x2000 + work 0x0040
@@ -1584,7 +1890,7 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
         return rank_config_board_to_index(layout.cfg, b2, giOut);
     };
 
-    auto prune_att = [&](int side, size_t u, uint16_t& w, int mode) -> bool {
+    auto prune_att = [&](int side, uint64_t idx, uint16_t& w, int mode) -> bool {
         const int opp = SingleStream ? 0 : (side ^ 1);
         const int oppColor = side ^ 1;
         if (w & 0x4000u) {
@@ -1593,7 +1899,6 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
             if ((w & 0x0100u) && !(w & 0x0200u)) { w &= ~0x0100u; cleared = true; }
             if (cleared) return true;
         }
-        const uint64_t idx = unres[side].idx[u];
         RetroLayout::Position p; layout.decode<false>(idx, p);
         const Board& b = p.board; uint32_t moves[256];
         const int nm = b.gen_legal(side, moves, 256);
@@ -1691,10 +1996,9 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
         return chg;
     };
 
-    auto prune_def = [&](int side, size_t u, uint16_t& w, int mode) -> bool {
+    auto prune_def = [&](int side, uint64_t idx, uint16_t& w, int mode) -> bool {
         const int opp = SingleStream ? 0 : (side ^ 1);
         const int oppColor = side ^ 1;
-        const uint64_t idx = unres[side].idx[u];
         RetroLayout::Position p; layout.decode<false>(idx, p);
         const Board& b = p.board; uint32_t moves[256];
         const int nm = b.gen_legal(side, moves, 256);
@@ -1791,20 +2095,20 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
         w &= ~0x0200u; return true;
     };
 
-    // Helper: split sorted sparse IDs `settledU` by shard and emit ExtDeltaLayers
+    // Helper: split sorted global indices `settledGi` by shard and emit ExtDeltaLayers
     uint64_t adjLayerSeq = 0;
-    auto emit_sharded_deltas = [&](int s, uint16_t outCode, const std::vector<size_t>& settledU) -> bool {
-        if (settledU.empty()) return true;
+    auto emit_sharded_deltas = [&](int s, uint16_t outCode, const std::vector<uint64_t>& settledGi) -> bool {
+        if (settledGi.empty()) return true;
         size_t pos = 0;
-        const size_t total = settledU.size();
+        const size_t total = settledGi.size();
         std::vector<uint64_t> localBuf;
         while (pos < total) {
-            const uint32_t m = shard_of(unres[s].idx[settledU[pos]]);
+            const uint32_t m = shard_of(settledGi[pos]);
             const uint64_t shStart = shards[m].start;
             const uint64_t shEnd = shStart + shards[m].len;
             localBuf.clear();
             while (pos < total) {
-                const uint64_t gi = unres[s].idx[settledU[pos]];
+                const uint64_t gi = settledGi[pos];
                 if (gi >= shEnd) break;
                 localBuf.push_back(gi - shStart);
                 ++pos;
@@ -1821,10 +2125,10 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
     };
 
     bool done[2] = {false, false};
-    std::vector<size_t> activeList[kStreams];
+    std::vector<uint64_t> activeList[kStreams];
     LargeBuf<std::atomic<uint8_t>> seenBm[kStreams];
     for (int s = 0; s < kStreams; ++s) {
-        const size_t sb = (unres[s].idx.size() + 7) / 8;
+        const size_t sb = (unres[s].size() + 7) / 8;
         if (sb > 0 && !seenBm[s].allocate(sb, true)) { errOut = "OOM ext sparse seenBm"; return false; }
     }
 
@@ -1833,32 +2137,24 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
     for (;;) {
         for (int s = 0; s < kStreams; ++s) {
             activeList[s].clear();
-            const size_t nU = unres[s].idx.size();
-            if (nU == 0) continue;
-            std::vector<std::vector<size_t>> locAct(threads);
-            std::atomic<size_t> next{0};
-            parallel_workers(threads, [&](int tid) {
-                auto& out = locAct[tid];
-                for (size_t start; (start = next.fetch_add(4096, std::memory_order_relaxed)) < nU;) {
-                    const size_t stop = std::min(nU, start + 4096);
-                    for (size_t u = start; u < stop; ++u) {
-                        if (!is_unres_u(s, u)) continue;
-                        const uint8_t f = flags[s][u];
-                        if ((f & 0xF0u) == 0) continue;
-                        uint16_t w = expand_word_u(s, u);
-                        w = (w & 0xFC3Fu);
-                        if (f & 0x20u) w |= 0x0080u;
-                        if (f & 0x10u) w |= 0x0200u;
-                        if (f & 0x80u) w |= 0x0040u;
-                        if (f & 0x40u) w |= 0x0100u;
-                        if (w & 0x4000u) {
-                            if ((w & 0x00C0u) == 0x0040u) w &= ~0x0040u;
-                            if ((w & 0x0300u) == 0x0100u) w &= ~0x0100u;
-                        }
-                        store_work_u(s, u, w);
-                        if (w & 0x03C0u) out.push_back(u);
-                    }
+            if (unres[s].size() == 0) continue;
+            std::vector<std::vector<uint64_t>> locAct(threads);
+            unres[s].for_each_parallel(threads, [&](int tid, uint64_t gi, size_t u) {
+                if (!is_unres_u(s, u)) return;
+                const uint8_t f = flags[s][u];
+                if ((f & 0xF0u) == 0) return;
+                uint16_t w = expand_word_u(s, u);
+                w = (w & 0xFC3Fu);
+                if (f & 0x20u) w |= 0x0080u;
+                if (f & 0x10u) w |= 0x0200u;
+                if (f & 0x80u) w |= 0x0040u;
+                if (f & 0x40u) w |= 0x0100u;
+                if (w & 0x4000u) {
+                    if ((w & 0x00C0u) == 0x0040u) w &= ~0x0040u;
+                    if ((w & 0x0300u) == 0x0100u) w &= ~0x0100u;
                 }
+                store_work_u(s, u, w);
+                if (w & 0x03C0u) locAct[tid].push_back(gi);
             });
             for (int t = 0; t < threads; ++t)
                 activeList[s].insert(activeList[s].end(), locAct[t].begin(), locAct[t].end());
@@ -1879,7 +2175,10 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
                     for (size_t start; (start = next.fetch_add(256, std::memory_order_relaxed)) < an;) {
                         const size_t stop = std::min(an, start + 256);
                         for (size_t k = start; k < stop; ++k) {
-                            const size_t u = act[k];
+                            const uint64_t gi = act[k];
+                            const int64_t u64 = unres[side].find(gi);
+                            if (u64 < 0) continue;
+                            const size_t u = (size_t)u64;
                             if (!is_unres_u(side, u)) continue;
                             uint16_t w = expand_word_u(side, u);
                             uint16_t nw = w;
@@ -1890,7 +2189,7 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
                             } else {
                                 const uint16_t mask = (step & 1) ? 0x0140u : 0x0280u;
                                 if ((w & mask) == 0) continue;
-                                const bool ch = (step & 1) ? prune_att(side, u, nw, mode) : prune_def(side, u, nw, mode);
+                                const bool ch = (step & 1) ? prune_att(side, gi, nw, mode) : prune_def(side, gi, nw, mode);
                                 if (ch) up.push_back({u, nw});
                             }
                         }
@@ -1902,8 +2201,9 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
                 if (sc) {
                     anyChg = true;
                     if (mode != 3)
-                        act.erase(std::remove_if(act.begin(), act.end(), [&](size_t u) {
-                            return !is_unres_u(side, u) || (flags[side][u] & 0x0Fu) == 0;
+                        act.erase(std::remove_if(act.begin(), act.end(), [&](uint64_t gi) {
+                            const int64_t u64 = unres[side].find(gi);
+                            return u64 < 0 || !is_unres_u(side, (size_t)u64) || (flags[side][(size_t)u64] & 0x0Fu) == 0;
                         }), act.end());
                 }
             }
@@ -1917,26 +2217,29 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
         for (int winner = 0; winner < kStreams; ++winner) {
             if (done[winner]) continue;
             const int loser = SingleStream ? 0 : (winner ^ 1);
-            std::vector<size_t> fLoss;
-            for (size_t u : activeList[loser]) {
+            std::vector<uint64_t> fLoss;
+            for (uint64_t gi : activeList[loser]) {
+                const int64_t u64 = unres[loser].find(gi);
+                if (u64 < 0) continue;
+                const size_t u = (size_t)u64;
                 if (!is_unres_u(loser, u)) continue;
                 const uint16_t w = expand_word_u(loser, u);
                 if (w & 0x4000u) continue;
                 bool pv = false;
                 if (w & 0x00C0u) { if ((w & 0x00C0u) == 0x0040u) pv = true; }
                 else if (w & 0x0300u) { if ((w & 0x0300u) == 0x0100u) pv = true; }
-                if (pv) { aux[loser][u] |= 0x04u; fLoss.push_back(u); }
+                if (pv) { aux[loser][u] |= 0x04u; fLoss.push_back(gi); }
             }
             if (fLoss.empty()) { done[winner] = true; continue; }
             std::sort(fLoss.begin(), fLoss.end());
             if (!emit_sharded_deltas(loser, encode_dtc(loop, 1, expand127), fLoss)) return false;
 
             uint32_t maxCov = 1;
-            std::vector<size_t> fWin;
+            std::vector<uint64_t> fWin;
             for (uint32_t d = 1; ; ++d) {
                 if (d & 1u) {
                     if (fLoss.empty()) break;
-                    std::vector<std::vector<size_t>> locWin(threads);
+                    std::vector<std::vector<uint64_t>> locWin(threads);
                     std::atomic<size_t> next{0};
                     const size_t n = fLoss.size();
                     const int w = (n >= 512) ? threads : 1;
@@ -1945,12 +2248,12 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
                         for (size_t start; (start = next.fetch_add(256, std::memory_order_relaxed)) < n;) {
                             const size_t stop = std::min(n, start + 256);
                             for (size_t k = start; k < stop; ++k) {
-                                const uint64_t gi = unres[loser].idx[fLoss[k]];
+                                const uint64_t gi = fLoss[k];
                                 auto em = [&](uint64_t pred) {
                                     const int64_t pu = unres[winner].find(pred);
                                     if (pu >= 0 && is_unres_u(winner, (size_t)pu) &&
                                         bm_atomic_set(seenBm[winner].data(), (uint64_t)pu))
-                                        out.push_back((size_t)pu);
+                                        out.push_back(pred);
                                 };
                                 if (SingleStream) layout.predecessors_sym(gi, em);
                                 else layout.predecessors(gi, winner, em);
@@ -1959,15 +2262,18 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
                     });
                     fWin.clear();
                     for (int t = 0; t < w; ++t) fWin.insert(fWin.end(), locWin[t].begin(), locWin[t].end());
-                    for (size_t pu : fWin) seenBm[winner][pu >> 3].store(0, std::memory_order_relaxed);
                     if (fWin.empty()) break;
                     std::sort(fWin.begin(), fWin.end());
-                    for (size_t pu : fWin) aux[winner][pu] |= 0x02u;
+                    for (uint64_t pgi : fWin) {
+                        const size_t pu = (size_t)unres[winner].find(pgi);
+                        seenBm[winner][pu >> 3].store(0, std::memory_order_relaxed);
+                        aux[winner][pu] |= 0x02u;
+                    }
                     if (!emit_sharded_deltas(winner, encode_dtc(loop, d + 1, expand127), fWin)) return false;
                     if (d + 1 > maxCov) maxCov = d + 1;
                 } else {
                     if (fWin.empty()) break;
-                    std::vector<std::vector<size_t>> locCand(threads);
+                    std::vector<std::vector<uint64_t>> locCand(threads);
                     std::atomic<size_t> next{0};
                     const size_t n = fWin.size();
                     const int w = (n >= 512) ? threads : 1;
@@ -1976,25 +2282,28 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
                         for (size_t start; (start = next.fetch_add(256, std::memory_order_relaxed)) < n;) {
                             const size_t stop = std::min(n, start + 256);
                             for (size_t k = start; k < stop; ++k) {
-                                const uint64_t gi = unres[winner].idx[fWin[k]];
+                                const uint64_t gi = fWin[k];
                                 auto em = [&](uint64_t pred) {
                                     const int64_t pu = unres[loser].find(pred);
                                     if (pu >= 0 && is_unres_u(loser, (size_t)pu) &&
                                         !(aux[loser][(size_t)pu] & 0x01u) &&
                                         bm_atomic_set(seenBm[loser].data(), (uint64_t)pu))
-                                        out.push_back((size_t)pu);
+                                        out.push_back(pred);
                                 };
                                 if (SingleStream) layout.predecessors_sym(gi, em);
                                 else layout.predecessors(gi, loser, em);
                             }
                         }
                     });
-                    std::vector<size_t> cand;
+                    std::vector<uint64_t> cand;
                     for (int t = 0; t < w; ++t) cand.insert(cand.end(), locCand[t].begin(), locCand[t].end());
-                    for (size_t pu : cand) seenBm[loser][pu >> 3].store(0, std::memory_order_relaxed);
+                    for (uint64_t pgi : cand) {
+                        const size_t pu = (size_t)unres[loser].find(pgi);
+                        seenBm[loser][pu >> 3].store(0, std::memory_order_relaxed);
+                    }
                     if (cand.empty()) break;
 
-                    std::vector<std::vector<size_t>> locLoss(threads);
+                    std::vector<std::vector<uint64_t>> locLoss(threads);
                     next.store(0, std::memory_order_relaxed);
                     const size_t nc = cand.size();
                     const int w2 = (nc >= 512) ? threads : 1;
@@ -2003,8 +2312,7 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
                         for (size_t start; (start = next.fetch_add(256, std::memory_order_relaxed)) < nc;) {
                             const size_t stop = std::min(nc, start + 256);
                             for (size_t k = start; k < stop; ++k) {
-                                const size_t u = cand[k];
-                                const uint64_t gi = unres[loser].idx[u];
+                                const uint64_t gi = cand[k];
                                 RetroLayout::Position p; layout.decode<false>(gi, p);
                                 const Board& b = p.board; uint32_t moves[256];
                                 const int nm = b.gen_legal(loser, moves, 256);
@@ -2015,7 +2323,7 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
                                     if (c >= count) continue;
                                     if (!is_known_win_gi(winner, c)) { allLose = false; break; }
                                 }
-                                if (allLose) out.push_back(u);
+                                if (allLose) out.push_back(gi);
                             }
                         }
                     });
@@ -2023,7 +2331,10 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
                     for (int t = 0; t < w2; ++t) fLoss.insert(fLoss.end(), locLoss[t].begin(), locLoss[t].end());
                     if (fLoss.empty()) break;
                     std::sort(fLoss.begin(), fLoss.end());
-                    for (size_t pu : fLoss) aux[loser][pu] |= 0x04u;
+                    for (uint64_t pgi : fLoss) {
+                        const size_t pu = (size_t)unres[loser].find(pgi);
+                        aux[loser][pu] |= 0x04u;
+                    }
                     if (!emit_sharded_deltas(loser, encode_dtc(loop, d + 1, expand127), fLoss)) return false;
                     if (d + 1 > maxCov) maxCov = d + 1;
                 }
@@ -2043,27 +2354,26 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
     // ---- Pass D: Commit loop >= 1 newly settled wins & losses back to disk shards ----
     {
         std::vector<uint8_t> wBuf(shards[0].bmBytes), lBuf(shards[0].bmBytes);
-        size_t cursor[2] = {0, 0};
         for (uint32_t m = 0; m < numShards; ++m) {
             const ShardFile& sh = shards[m];
-            const uint64_t shEnd = sh.start + sh.len;
             for (int s = 0; s < kStreams; ++s) {
-                const size_t startCur = cursor[s];
+                const auto& sl = unres[s].slices[m];
+                if (sl.cnt == 0) continue;
                 bool anyNew = false;
-                while (cursor[s] < unres[s].idx.size() && unres[s].idx[cursor[s]] < shEnd) {
-                    if (aux[s][cursor[s]] & 0x06u) anyNew = true;
-                    ++cursor[s];
+                const size_t uEnd = sl.baseU + sl.cnt;
+                for (size_t u = sl.baseU; u < uEnd; ++u) {
+                    if (aux[s][u] & 0x06u) { anyNew = true; break; }
                 }
                 if (!anyNew) continue;
                 if (!sh.read_plane(s, 1, wBuf.data()) || !sh.read_plane(s, 2, lBuf.data())) {
                     errOut = "ext sparse adj read shard commit failed";
                     return false;
                 }
-                for (size_t u = startCur; u < cursor[s]; ++u) {
+                unres[s].for_each_in_shard(m, [&](uint64_t li, size_t u) {
                     const uint8_t a = aux[s][u];
-                    if (a & 0x02u) bm_set(wBuf.data(), unres[s].idx[u] - sh.start);
-                    else if (a & 0x04u) bm_set(lBuf.data(), unres[s].idx[u] - sh.start);
-                }
+                    if (a & 0x02u) bm_set(wBuf.data(), li);
+                    else if (a & 0x04u) bm_set(lBuf.data(), li);
+                });
                 if (!sh.write_plane(s, 1, wBuf.data()) || !sh.write_plane(s, 2, lBuf.data())) {
                     errOut = "ext sparse adj write shard commit failed";
                     return false;
@@ -2146,7 +2456,9 @@ bool stream_write_sharded(const RetroLayout& layout,
                           bool emitLzw, const std::string& lzwPath,
                           bool keepWdl, std::vector<uint8_t> (&wdlOut)[2],
                           bool packInvalidDist,
-                          const std::string& dir, int threads, std::string& errOut) {
+                          const std::string& dir, int threads,
+                          uint64_t compMemBudgetBytes, std::string& errOut,
+                          bool lzwFast = false) {
     const uint64_t count = layout.count;
     const bool sym = layout.symmetric;
     const unsigned streamCount = sym ? 1u : 2u;
@@ -2164,7 +2476,7 @@ bool stream_write_sharded(const RetroLayout& layout,
     LzwStreamWriter lzwWriter;
     if (emitLzw) {
         const std::vector<size_t> wdlStrides = compute_wdl_byte_strides(layout.cfg);
-        if (!lzwWriter.init(lzwPath, count, streamCount, auxKey, threads, &wdlStrides)) {
+        if (!lzwWriter.init(lzwPath, count, streamCount, auxKey, threads, &wdlStrides, lzwFast)) {
             errOut = "ext init .lzw writer failed"; return false;
         }
         if (keepWdl) {
@@ -2424,7 +2736,8 @@ bool stream_write_sharded(const RetroLayout& layout,
                                         reinterpret_cast<uint16_t*>(dst), len / 2);
             },
             auxKey, threads, (isDtc && dtcExpand127) ? 1 : 0,
-            validProd, packInvalidDist ? &u16Strides : nullptr);
+            validProd, packInvalidDist ? &u16Strides : nullptr,
+            compMemBudgetBytes);
         if (!ok || !write_file_simple(infoPath, build_stat_block(st))) {
             errOut = "ext write lzdt failed"; return false;
         }
@@ -2571,11 +2884,15 @@ bool run_backend_external(const MaterialSignature& sig, const RankConfig& cfg,
             prof_mark("ext:dtc-adj");
         }
 
+        const uint64_t totalHashBytes = genCfg.hashMB * (1024ull * 1024ull);
+        const uint64_t dtcLiveBytes = deps.ram_used_bytes() + shards[0].bmBytes;
+        const uint64_t dtcCompBudget = calc_compress_mem_budget(totalHashBytes, dtcLiveBytes);
         if (!stream_write_sharded(
                 layout, sig, shards, shardEntries, symBudgetBytes, dtcDeltas, true,
                 repRules, dtcLoop, dtcExpand127,
                 genCfg.saveDtc, dtcPath, 0xB19122DEu, dtcInfoPath,
-                true, lzwPath, keepWdl, wdlOut, genCfg.packInvalidDist, dir, threads, errOut)) {
+                true, lzwPath, keepWdl, wdlOut, genCfg.packInvalidDist, dir, threads,
+                dtcCompBudget, errOut, genCfg.lzwFast)) {
             return false;
         }
         dtcDeltas[0].clear(); dtcDeltas[1].clear();
@@ -2663,8 +2980,14 @@ bool run_backend_external(const MaterialSignature& sig, const RankConfig& cfg,
             return 0u;
         };
 
+        const uint64_t totalHashBytes = genCfg.hashMB * (1024ull * 1024ull);
+        const uint64_t stage5TableBytes =
+            count * sizeof(uint16_t) * kStreams +
+            uint64_t(bmBytes) * (uint64_t)(kStreams * 3 + kStreams + 2);
+        const uint64_t remDegBudget = calc_rep_dtm_remdeg_budget(
+            solveBudget, totalHashBytes, deps.ram_used_bytes(), stage5TableBytes);
         if (!seed_repetition_dtm_from_wdl_fn(layout, isValidFn, wdlClassFn, dtm, sym,
-                                             genCfg.thinkDoubleChase, fastCap, threads)) {
+                                             genCfg.thinkDoubleChase, fastCap, threads, remDegBudget)) {
             errOut = "external repetition DTM seed failed"; return false;
         }
         gWin[0].reset(); gWin[1].reset();
@@ -2743,6 +3066,10 @@ bool run_backend_external(const MaterialSignature& sig, const RankConfig& cfg,
                 std::memcpy(validDst, gValid[s].data() + vByteOff, vBytes);
             };
         }
+        const uint64_t repDtmLiveBytes = deps.ram_used_bytes()
+            + count * sizeof(uint16_t) * kStreams
+            + (gValid[0].empty() ? 0ull : uint64_t(bmBytes) * kStreams);
+        const uint64_t repDtmCompBudget = calc_compress_mem_budget(totalHashBytes, repDtmLiveBytes);
         if (!write_lzdt_stream(
                 dtmPath, 0xC7B382A6u, count, streamCount, dtmEmpty,
                 [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
@@ -2750,7 +3077,8 @@ bool run_backend_external(const MaterialSignature& sig, const RankConfig& cfg,
                     std::memcpy(dst, base + uint64_t(b) * kLzdtBlock, len);
                 },
                 material_aux(sig), genCfg.threads, 0,
-                validProd, genCfg.packInvalidDist ? &u16Strides : nullptr) ||
+                validProd, genCfg.packInvalidDist ? &u16Strides : nullptr,
+                repDtmCompBudget) ||
             !write_file_simple(dtmInfoPath, build_stat_block(dtmStat))) {
             errOut = "external rep write .lzdtm failed"; return false;
         }
@@ -2775,11 +3103,15 @@ bool run_backend_external(const MaterialSignature& sig, const RankConfig& cfg,
     if (!dtmOk) return false;
     prof_mark("ext:dtm");
 
+    const uint64_t totalHashBytes = genCfg.hashMB * (1024ull * 1024ull);
+    const uint64_t dtmLiveBytes = deps.ram_used_bytes() + shards[0].bmBytes;
+    const uint64_t dtmCompBudget = calc_compress_mem_budget(totalHashBytes, dtmLiveBytes);
     if (!stream_write_sharded(
             layout, sig, shards, shardEntries, symBudgetBytes, dtmDeltas, false,
             false, 0, false,
             true, dtmPath, 0xC7B382A6u, dtmInfoPath,
-            false, "", false, wdlOut, genCfg.packInvalidDist, dir, threads, errOut)) {
+            false, "", false, wdlOut, genCfg.packInvalidDist, dir, threads,
+            dtmCompBudget, errOut)) {
         return false;
     }
     dtmDeltas[0].clear(); dtmDeltas[1].clear();

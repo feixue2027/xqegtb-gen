@@ -690,10 +690,11 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
             auto eval_adj_init = [&](uint64_t i, const RetroLayout::Position& p) {
                 const auto& b = p.board;
                 if (!layout.in_check(p, p.occupied, side, b.kingPos[side])) {
+                    if (!layout.canSideChase[side ^ 1] || !layout.sideHasChaseableVictim[side]) return;
                     uint32_t oppChase[64];
                     int nOppChase = 0;
-                    layout.for_each_pseudo_pos(p, side ^ 1, [&](uint8_t, uint8_t, int from, int to, uint8_t cap, uint8_t) {
-                        if (cap && has_chase_capture_on(b, from, to) && nOppChase < 64)
+                    layout.for_each_chase_cap_pos(p, side ^ 1, [&](int from, int to) {
+                        if (has_chase_capture_on(b, from, to) && nOppChase < 64)
                             oppChase[nOppChase++] = make_move(from, to);
                     });
                     if (nOppChase == 0) return;
@@ -1697,7 +1698,8 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                                  ValidFn&& is_valid,
                                  WdlFn&& wdl_class,
                                  LargeBuf<uint16_t> (&dtm)[2],
-                                 bool thinkDoubleChase, Capture&& capture, int threads) {
+                                 bool thinkDoubleChase, Capture&& capture, int threads,
+                                 uint64_t remDegBudgetBytes = UINT64_MAX) {
     constexpr int kStreams = SingleStream ? 1 : 2;
     const uint64_t count = layout.count;
     const size_t bmBytes = (size_t)((count + 7) / 8);
@@ -1870,10 +1872,11 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
             auto eval_stage2 = [&](uint64_t i, uint8_t cls, const RetroLayout::Position& p) {
                 const Board& b = p.board;
                 if (!layout.in_check(p, p.occupied, side, b.kingPos[side])) {
+                    if (!layout.canSideChase[side ^ 1] || !layout.sideHasChaseableVictim[side]) return;
                     uint32_t oppChase[64];
                     int nOppChase = 0;
-                    layout.for_each_pseudo_pos(p, side ^ 1, [&](uint8_t, uint8_t, int from, int to, uint8_t cap, uint8_t) {
-                        if (cap && has_chase_capture_on(b, from, to) && nOppChase < 64)
+                    layout.for_each_chase_cap_pos(p, side ^ 1, [&](int from, int to) {
+                        if (has_chase_capture_on(b, from, to) && nOppChase < 64)
                             oppChase[nOppChase++] = make_move(from, to);
                     });
                     if (nOppChase == 0) return;
@@ -2430,11 +2433,11 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
 
     // Stage 5: Provisional distance propagation (degree-counted O(1) loser settlement +
     // hybrid dense/sparse buckets + reuse bmLoss as settledWin!).
-    // Allocate seenBm (and optional remDeg) AFTER bmWin is freed.
+    // Allocate seenBm (and optional remDeg when remaining budget fits N bytes) AFTER bmWin is freed.
     LargeBuf<std::atomic<uint8_t>> seenBm;
     seenBm.allocate(bmBytes, true);
     LargeBuf<std::atomic<uint8_t>> remDeg;
-    const bool useRemDeg = remDeg.allocate((size_t)count, true);
+    const bool useRemDeg = (remDegBudgetBytes >= count) && remDeg.allocate((size_t)count, true);
     LargeBuf<uint8_t>& settledWin = bmLoss;
     const uint64_t stage5BucketCap = std::min<uint64_t>(
         std::max<uint64_t>(4096, count / 64ull),
@@ -3027,9 +3030,9 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
         auto ms = [](StageClock::time_point a, StageClock::time_point b) {
             return std::chrono::duration<double, std::milli>(b - a).count();
         };
-        std::fprintf(stderr, "[prof] dtm-seed-split s1=%.1f s2=%.1f s3=%.1f s4=%.1f s5=%.1f ms\n",
+        std::fprintf(stderr, "[prof] dtm-seed-split s1=%.1f s2=%.1f s3=%.1f s4=%.1f s5=%.1f ms (remDeg=%d)\n",
                      ms(tS1Start, tS2Start), ms(tS2Start, tS3Start), ms(tS3Start, tS4Start),
-                     ms(tS4Start, tS5Start), ms(tS5Start, tS5End));
+                     ms(tS4Start, tS5Start), ms(tS5Start, tS5End), useRemDeg ? 1 : 0);
     }
 
     // Mode 10: install WDL bit (0x800) from parity of provisional distance
@@ -3068,12 +3071,13 @@ bool seed_repetition_dtm_impl(const RetroLayout& layout,
                               const LargeBuf<uint8_t> (&valid)[2],
                               const LargeBuf<uint8_t> (&wdl)[2],
                               LargeBuf<uint16_t> (&dtm)[2],
-                              bool thinkDoubleChase, Capture&& capture, int threads) {
+                              bool thinkDoubleChase, Capture&& capture, int threads,
+                              uint64_t remDegBudgetBytes = UINT64_MAX) {
     return seed_repetition_dtm_generic<Index, SingleStream>(
         layout,
         [&](int s, uint64_t i) { return bm_get(valid[s].data(), i); },
         [&](int s, uint64_t i) { return wdl_get2(wdl[s].data(), i); },
-        dtm, thinkDoubleChase, std::forward<Capture>(capture), threads);
+        dtm, thinkDoubleChase, std::forward<Capture>(capture), threads, remDegBudgetBytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -4061,10 +4065,11 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         }
         if (!write_lzw_stream(
                 "sjk/" + name + ".lzw", count, streamCount, wdlEmpty,
-                lzwProd, auxKey, genCfg.threads, wdlConst, &wdlStrides)) {
+                lzwProd, auxKey, genCfg.threads, wdlConst, &wdlStrides, genCfg.lzwFast)) {
             errOut = "write .lzw failed";
             return false;
         }
+        prof_mark("lzw:write");
         if (keepWdl) {
             if (repRules) {
                 for (unsigned s = 0; s < streamCount; ++s)
@@ -4209,6 +4214,13 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         for (int s = 0; s < kStreams; ++s) {
             if (!dtm[s].allocate((size_t)count, true)) { errOut = "OOM dtm"; return false; }
         }
+        const uint64_t stage5TableBytes =
+            count * sizeof(uint16_t) * kStreams +
+            ((count + 3) / 4) * kStreams +
+            (foldedValid ? 0ull : bmBytes * kStreams) +
+            bmBytes * (uint64_t)(kStreams + 2);
+        const uint64_t remDegBudget = calc_rep_dtm_remdeg_budget(
+            solveBudgetBytes, totalHashBytes, deps.ram_used_bytes(), stage5TableBytes);
         bool seedOk = false;
         if (foldedValid) {
             seedOk = seed_repetition_dtm_generic<Index, SingleStream>(
@@ -4219,10 +4231,10 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                 [&](int s, uint64_t i) -> uint8_t {
                     return (uint8_t)((wdl[s][i >> 2] >> ((i & 3) * 2)) & 3u);
                 },
-                dtm, genCfg.thinkDoubleChase, fast_capture, threads);
+                dtm, genCfg.thinkDoubleChase, fast_capture, threads, remDegBudget);
         } else {
             seedOk = seed_repetition_dtm_impl<Index, SingleStream>(
-                layout, valid, wdl, dtm, genCfg.thinkDoubleChase, fast_capture, threads);
+                layout, valid, wdl, dtm, genCfg.thinkDoubleChase, fast_capture, threads, remDegBudget);
         }
         if (!seedOk) {
             errOut = "retrograde distance overflow (repetition DTM seed)";
@@ -4391,16 +4403,17 @@ bool seed_repetition_dtm_from_wdl_fn(
     LargeBuf<uint16_t> (&dtm)[2], bool singleStream,
     bool thinkDoubleChase,
     const std::function<uint16_t(uint8_t, int, const RetroLayout::Position&, int, int)>& fastCapture,
-    int threads) {
+    int threads,
+    uint64_t remDegBudgetBytes) {
     if (!layout.count) return false;
     if (layout.count <= UINT32_MAX) {
         return singleStream
-            ? seed_repetition_dtm_generic<uint32_t, true>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads)
-            : seed_repetition_dtm_generic<uint32_t, false>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads);
+            ? seed_repetition_dtm_generic<uint32_t, true>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads, remDegBudgetBytes)
+            : seed_repetition_dtm_generic<uint32_t, false>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads, remDegBudgetBytes);
     }
     return singleStream
-        ? seed_repetition_dtm_generic<uint64_t, true>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads)
-        : seed_repetition_dtm_generic<uint64_t, false>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads);
+        ? seed_repetition_dtm_generic<uint64_t, true>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads, remDegBudgetBytes)
+        : seed_repetition_dtm_generic<uint64_t, false>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads, remDegBudgetBytes);
 }
 
 bool refine_repetition_dtm_fast(const RetroLayout& layout,
