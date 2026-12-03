@@ -1182,26 +1182,17 @@ bool write_lzdt_stream(const std::string& path, uint32_t magic,
         nThreads = std::min(nThreads, budgetWorkers);
     }
 
-    // Allocate persistent per-thread encoders ONCE across the entire file!
     struct Job { unsigned s; uint32_t b; size_t len; };
-    std::vector<Job> allJobs;
-    for (unsigned s = 0; s < mirrorCount; ++s) {
-        if (plan[s].empty) continue;
-        for (uint32_t b = 0; b < plan[s].numBlocks; ++b) {
-            const size_t len = (b + 1 == plan[s].numBlocks)
-                                   ? (size_t)plan[s].tailRem
-                                   : kBlockSize;
-            allJobs.push_back({s, b, len});
-        }
-    }
+    const uint64_t numJobs = uint64_t(plan[0].numBlocks) + (mirrorCount > 1 ? plan[1].numBlocks : 0);
+    auto job_at = [&](uint64_t index) -> Job {
+        const unsigned stream = index < plan[0].numBlocks ? 0u : 1u;
+        const uint32_t block = uint32_t(stream == 0 ? index : index - plan[0].numBlocks);
+        const auto& p = plan[stream];
+        return {stream, block, block + 1 == p.numBlocks ? size_t(p.tailRem) : kBlockSize};
+    };
+    const int workers = int(std::min<uint64_t>(numJobs, nThreads));
+    const size_t window = size_t(std::min<uint64_t>(numJobs, std::max(1, 2 * workers)));
 
-    const int workers = (int)std::min<size_t>(allJobs.size(), (size_t)nThreads);
-    // Hard-cap in-flight batch size so high thread counts do not accumulate 2*threads MiB
-    // in batchOut (or sequential-merger staging maps) while keeping workers saturated.
-    // Under a tight memory budget (few workers), scale batchCap down proportionally (1 when workers<=1).
-    const int minBatch = (memBudgetBytes > 0) ? (workers <= 1 ? 1 : std::max(workers * 2, 4))
-                                              : std::max(workers * 2, 16);
-    const uint32_t batchCap = (uint32_t)std::min<int>(minBatch, std::max(workers, 32));
     std::vector<std::unique_ptr<LzmaRefEncoder>> encoders(workers);
     std::vector<std::vector<uint8_t>> rawBufs(workers);
     std::vector<std::vector<uint8_t>> compBufs(workers);
@@ -1213,8 +1204,6 @@ bool write_lzdt_stream(const std::string& path, uint32_t magic,
         });
     }
 
-    std::vector<std::vector<uint8_t>> batchOut(batchCap);
-    std::atomic<bool> failed{false};
     unsigned prevStream = 0;
     bool startedPayload = false;
 
@@ -1231,79 +1220,147 @@ bool write_lzdt_stream(const std::string& path, uint32_t magic,
         }
     }
 
-    for (size_t base = 0; base < allJobs.size() && !failed.load(std::memory_order_relaxed); base += batchCap) {
-        const size_t cnt = std::min<size_t>(batchCap, allJobs.size() - base);
-        const int bw = (int)std::min<size_t>(cnt, (size_t)workers);
-        std::atomic<size_t> next{0};
-        parallel_workers(bw, [&](int tid) {
-            auto& enc = *encoders[tid];
-            auto& raw = rawBufs[tid];
-            auto& comp = compBufs[tid];
-            for (size_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < cnt;) {
-                const Job& j = allJobs[base + k];
-                producer(j.s, j.b, raw.data(), j.len);
-                if (j.len == kBlockSize && zeroFullBlobPtr && !zeroFullBlobPtr->empty() &&
-                    is_all_zero(raw.data(), j.len)) {
-                    batchOut[k] = *zeroFullBlobPtr;
-                    continue;
+    auto encode = [&](int tid, const Job& j, std::vector<uint8_t>& blob) {
+        auto& enc = *encoders[tid];
+        auto& raw = rawBufs[tid];
+        auto& comp = compBufs[tid];
+        producer(j.s, j.b, raw.data(), j.len);
+        if (j.len == kBlockSize && zeroFullBlobPtr && !zeroFullBlobPtr->empty() &&
+            is_all_zero(raw.data(), j.len)) {
+            blob = *zeroFullBlobPtr;
+            return true;
+        }
+        const size_t n0 = enc.encode(raw.data(), j.len, comp.data(), comp.size());
+        if (!n0 || n0 + sizeof(kLzdtProps) >= 0xFFFFF) {
+            return false;
+        }
+        const uint8_t* bestPtr = comp.data();
+        size_t bestLen = n0;
+        if (packInv) {
+            const size_t nWords = j.len / sizeof(uint16_t);
+            validProducer(j.s, j.b, validBufs[tid].data(), nWords);
+            auto& pk = packedBufs[tid];
+            std::memcpy(pk.data(), raw.data(), j.len);
+            if (pack_u16_block_invalid(reinterpret_cast<uint16_t*>(pk.data()),
+                                       nWords, validBufs[tid].data(), packStrides)) {
+                auto& alt = compAltBufs[tid];
+                const size_t n1 = enc.encode(pk.data(), j.len, alt.data(), alt.size());
+                if (n1 > 0 && n1 < bestLen) {
+                    bestPtr = alt.data();
+                    bestLen = n1;
                 }
-                const size_t n0 = enc.encode(raw.data(), j.len, comp.data(), comp.size());
-                if (!n0 || n0 + sizeof(kLzdtProps) >= 0xFFFFF) {
-                    failed.store(true, std::memory_order_relaxed);
-                    batchOut[k].clear();
-                    return;
+            }
+        }
+        blob.assign(bestPtr, bestPtr + bestLen);
+        blob.insert(blob.end(), std::begin(kLzdtProps), std::end(kLzdtProps));
+        return true;
+    };
+    auto emit = [&](const Job& j, const std::vector<uint8_t>& blob) {
+        if (startedPayload && j.s != prevStream) {
+            const size_t pad = (size_t)((64 - (filePos % 64)) % 64);
+            if (pad) {
+                if (!fwrite_all(f, kZeros64, pad)) return false;
+                filePos += pad;
+            }
+        }
+        startedPayload = true;
+        prevStream = j.s;
+        StreamPlan& pl = plan[j.s];
+        if (blob.empty()) return false;
+        pl.packed[j.b] = (pl.totalSize << 20) | blob.size();
+        pl.totalSize += blob.size();
+        if (!fwrite_all(f, blob.data(), blob.size())) return false;
+        filePos += blob.size();
+        return true;
+    };
+
+    bool failed = false;
+    if (workers == 1) {
+        std::vector<uint8_t> blob;
+        for (uint64_t i = 0; i < numJobs; ++i) {
+            const Job j = job_at(i);
+            if (!encode(0, j, blob) || !emit(j, blob)) { failed = true; break; }
+        }
+    } else if (workers > 1 && numJobs <= window) {
+        std::vector<std::vector<uint8_t>> results(size_t(numJobs), std::vector<uint8_t>{});
+        std::atomic<uint64_t> next{0};
+        std::atomic<bool> encodeFailure{false};
+        parallel_workers(workers, [&](int tid) {
+            for (uint64_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < numJobs;) {
+                try {
+                    if (encode(tid, job_at(i), results[size_t(i)])) continue;
+                } catch (...) {
+                    // Report an allocation or producer error after the workers have joined.
                 }
-                const uint8_t* bestPtr = comp.data();
-                size_t bestLen = n0;
-                if (packInv) {
-                    const size_t nWords = j.len / sizeof(uint16_t);
-                    validProducer(j.s, j.b, validBufs[tid].data(), nWords);
-                    auto& pk = packedBufs[tid];
-                    std::memcpy(pk.data(), raw.data(), j.len);
-                    if (pack_u16_block_invalid(reinterpret_cast<uint16_t*>(pk.data()),
-                                               nWords, validBufs[tid].data(), packStrides)) {
-                        auto& alt = compAltBufs[tid];
-                        const size_t n1 = enc.encode(pk.data(), j.len, alt.data(), alt.size());
-                        if (n1 > 0 && n1 < bestLen) {
-                            bestPtr = alt.data();
-                            bestLen = n1;
-                        }
-                    }
-                }
-                batchOut[k].assign(bestPtr, bestPtr + bestLen);
-                batchOut[k].insert(batchOut[k].end(), std::begin(kLzdtProps), std::end(kLzdtProps));
+                encodeFailure.store(true, std::memory_order_relaxed);
+                return;
             }
         });
-        if (failed.load(std::memory_order_relaxed)) break;
-
-        for (size_t k = 0; k < cnt; ++k) {
-            const Job& j = allJobs[base + k];
-            if (startedPayload && j.s != prevStream) {
-                const size_t pad = (size_t)((64 - (filePos % 64)) % 64);
-                if (pad) {
-                    if (!fwrite_all(f, kZeros64, pad)) { failed.store(true); break; }
-                    filePos += pad;
+        failed = encodeFailure.load(std::memory_order_relaxed);
+        for (uint64_t i = 0; !failed && i < numJobs; ++i)
+            failed = !emit(job_at(i), results[size_t(i)]);
+    } else if (workers > 1) {
+        struct Result { std::vector<uint8_t> blob; bool ready = false; };
+        std::vector<Result> ring(window);
+        std::mutex mutex;
+        std::condition_variable available;
+        uint64_t assigned = 0, written = 0;
+        auto fail = [&] {
+            std::lock_guard<std::mutex> lock(mutex);
+            failed = true;
+            available.notify_all();
+        };
+        std::thread writer([&] {
+            for (uint64_t i = 0; i < numJobs; ++i) {
+                auto& result = ring[i % window];
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    available.wait(lock, [&] { return failed || result.ready; });
+                    if (failed) return;
                 }
+                if (!emit(job_at(i), result.blob)) { fail(); return; }
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    result.ready = false;
+                    ++written;
+                }
+                available.notify_all();
             }
-            startedPayload = true;
-            prevStream = j.s;
-            StreamPlan& pl = plan[j.s];
-            const auto& blob = batchOut[k];
-            if (blob.empty()) { failed.store(true); break; }
-            pl.packed[j.b] = (pl.totalSize << 20) | blob.size();
-            pl.totalSize += blob.size();
-            if (!fwrite_all(f, blob.data(), blob.size())) { failed.store(true); break; }
-            filePos += blob.size();
-        }
+        });
+        parallel_workers(workers, [&](int tid) {
+            for (;;) {
+                uint64_t i;
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    available.wait(lock, [&] {
+                        return failed || assigned == numJobs || assigned - written < window;
+                    });
+                    if (failed || assigned == numJobs) return;
+                    i = assigned++;
+                }
+                auto& result = ring[i % window];
+                try {
+                    if (!encode(tid, job_at(i), result.blob)) { fail(); return; }
+                } catch (...) {
+                    fail();
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    result.ready = true;
+                }
+                available.notify_all();
+            }
+        });
+        writer.join();
     }
 
     // Free encoders immediately before checksum pass.
     encoders.clear();
     rawBufs.clear();
     compBufs.clear();
-    batchOut.clear();
 
-    if (failed.load(std::memory_order_relaxed)) {
+    if (failed) {
         std::fclose(f);
         return false;
     }

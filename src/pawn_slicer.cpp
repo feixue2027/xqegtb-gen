@@ -3895,12 +3895,6 @@ bool run_pawn_slicer(const MaterialSignature& sig, const RankConfig& cfg,
             if (!ct.dep) return 0xFFFFu;
             return deps.probe_capture(*ct.dep, childStream, ct.flipped, dtmLayout, pos, from, to);
         };
-        auto boardCap = [&](uint8_t piece, int childStream, const Board& childBoard) -> uint16_t {
-            const auto& ct = capTargets[piece];
-            if (ct.isKing) return 1;
-            if (!ct.dep) return 0xFFFFu;
-            return deps.probe_board(*ct.dep, childStream, ct.flipped, childBoard);
-        };
         auto isValidFn = [&](int s, uint64_t i) -> bool {
             if (foldedValid) return ((gWdl[s][i >> 2] >> ((i & 3) * 2)) & 3u) != 3u;
             return bm_get(gValid[s].data(), i);
@@ -3925,7 +3919,7 @@ bool run_pawn_slicer(const MaterialSignature& sig, const RankConfig& cfg,
         prof_mark("slice:dtm-seed");
 
         uint16_t* dtmPtrs[2] = {dtm[0].data(), sym ? nullptr : dtm[1].data()};
-        if (!refine_repetition_dtm_fast(dtmLayout, dtmPtrs, sym, genCfg.thinkDoubleChase, boardCap, dtmThreads)) {
+        if (!refine_repetition_dtm_fast(dtmLayout, dtmPtrs, sym, genCfg.thinkDoubleChase, fastCap, dtmThreads)) {
             errOut = "pawn slice repetition DTM refine failed: " + name; return false;
         }
         prof_mark("slice:dtm-ref");

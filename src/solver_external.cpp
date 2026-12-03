@@ -2965,12 +2965,6 @@ bool run_backend_external(const MaterialSignature& sig, const RankConfig& cfg,
             if (!ct.dep) return 0xFFFFu;
             return deps.probe_capture(*ct.dep, childStream, ct.flipped, layout, pos, from, to);
         };
-        auto boardCap = [&](uint8_t piece, int childStream, const Board& childBoard) -> uint16_t {
-            const auto& ct = capTargets[piece];
-            if (ct.isKing) return 1;
-            if (!ct.dep) return 0xFFFFu;
-            return deps.probe_board(*ct.dep, childStream, ct.flipped, childBoard);
-        };
         auto isValidFn = [&](int s, uint64_t i) -> bool {
             return bm_get(gValid[s].data(), i);
         };
@@ -2995,7 +2989,7 @@ bool run_backend_external(const MaterialSignature& sig, const RankConfig& cfg,
         prof_mark("ext:dtm-seed");
 
         uint16_t* dtmPtrs[2] = {dtm[0].data(), sym ? nullptr : dtm[1].data()};
-        if (!refine_repetition_dtm_fast(layout, dtmPtrs, sym, genCfg.thinkDoubleChase, boardCap, threads)) {
+        if (!refine_repetition_dtm_fast(layout, dtmPtrs, sym, genCfg.thinkDoubleChase, fastCap, threads)) {
             errOut = "external repetition DTM refine failed"; return false;
         }
         prof_mark("ext:dtm-ref");

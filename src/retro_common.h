@@ -219,9 +219,11 @@ struct RetroLayout {
     Group group[10];
 
     RetroLayout() = default;
-    RetroLayout(const RankConfig& rankCfg, bool isSym) { init(rankCfg, isSym); }
+    RetroLayout(const RankConfig& rankCfg, bool isSym, bool buildMoves = true) {
+        init(rankCfg, isSym, buildMoves);
+    }
 
-    void init(const RankConfig& rankCfg, bool isSym) {
+    void init(const RankConfig& rankCfg, bool isSym, bool buildMoves = true) {
         cfg = rankCfg;
         count = cfg.logicalEntryCount;
         symmetric = isSym;
@@ -267,91 +269,93 @@ struct RetroLayout {
             gr.radixDiv.init(radix);
             for (int k = 0; k < n; ++k) gr.pieceType[k] = desc.pieceType[k];
 
-            gr.sqs.resize(tableRadix);
-            for (const Combo& c : desc.combos) {
-                if (c.normalRank >= tableRadix) continue;
-                for (size_t k = 0; k < c.squares.size() && k < 6; ++k)
-                    gr.sqs[c.normalRank].sq[k] = c.squares[k];
-            }
-
-            gr.rows.resize(tableRadix);
-            gr.moves.assign(size_t(tableRadix) * n * 90, kNoRank);
-            for (uint32_t r = 0; r < tableRadix; ++r) {
-                const uint8_t* squares = gr.sqs[r].sq;
-                auto& row = gr.rows[r];
-                auto key = [&](int slot, int sq) -> uint32_t {
-                    uint8_t sorted[6];
-                    for (int k = 0; k < n; ++k) sorted[k] = squares[k];
-                    if (slot >= 0) {
-                        sorted[slot] = (uint8_t)sq;
-                        int a = slot, b = slot + 1;
-                        while (a && desc.pieceType[a - 1] == desc.pieceType[slot]) --a;
-                        while (b < n && desc.pieceType[b] == desc.pieceType[slot]) ++b;
-                        std::sort(sorted + a, sorted + b);
-                        for (int k = a + 1; k < b; ++k)
-                            if (sorted[k] == sorted[k - 1]) return kNoRank;
-                    }
-                    uint32_t raw = 0;
-                    for (int k = 0; k < n; ++k) {
-                        const uint8_t t = piece_type(desc.pieceType[k]);
-                        const int cid = lut.table[side && is_black_restricted(t)][t][sorted[k]];
-                        if (cid < 0) return kNoRank;
-                        raw += (uint32_t)cid * desc.multiplier[k];
-                    }
-                    return raw < desc.lookup.size() ? desc.lookup[raw] : kNoRank;
-                };
-                row.mirror = (uint16_t)(key(-1, 0) >> 16);
-                row.begin = (uint32_t)gr.reverse.size();
-                for (int k = 0; k < n; ++k) {
-                    const int to = squares[k];
-                    const uint8_t type = piece_type(desc.pieceType[k]);
-                    auto step = [&](int from, int blocker = -1) {
-                        const uint32_t pair = gr.moves[(size_t(r) * n + k) * 90 + from];
-                        if (pair != kNoRank)
-                            gr.reverse.push_back({pair, (uint8_t)from, (uint8_t)to, (int8_t)blocker});
-                    };
-                    for (int sq = 0; sq < 90; ++sq) {
-                        bool dup = false;
-                        for (int z = 0; z < n; ++z) if (squares[z] == sq) { dup = true; break; }
-                        if (!dup) gr.moves[(size_t(r) * n + k) * 90 + sq] = key(k, sq);
-                    }
-                    switch (type) {
-                    case QK:
-                        for (int j = 0; j < g.kingAdjCount[to]; ++j) step(g.kingAdj[to][j]);
-                        break;
-                    case QA:
-                        for (int j = 0; j < g.advisorAdjCount[to]; ++j) step(g.advisorAdj[to][j]);
-                        break;
-                    case QB:
-                        for (int j = 0; j < g.bishopCount[to]; ++j) {
-                            const auto v = g.bishop[to][j];
-                            step(v.to, v.eye);
-                        }
-                        break;
-                    case QN:
-                        for (int j = 0; j < g.knightCount[to]; ++j) {
-                            const int from = g.knight[to][j].to;
-                            const int leg = from + ((rank_of(to) - rank_of(from)) / 2) * 9
-                                                 + (file_of(to) - file_of(from)) / 2;
-                            step(from, leg);
-                        }
-                        break;
-                    case QR: case QC:
-                        for (int d = 0; d < 4; ++d)
-                            for (int j = 0; j < g.rayLen[to][d]; ++j) step(g.ray[to][d][j], -2);
-                        break;
-                    case QP: {
-                        const int from = to + (side == kRed ? -9 : 9);
-                        if (from >= 0 && from < 90) step(from);
-                        if (g.pawnCrossed[side][to]) {
-                            if (file_of(to) > 0) step(to - 1);
-                            if (file_of(to) < 8) step(to + 1);
-                        }
-                        break;
-                    }
-                    }
+            if (buildMoves) {
+                gr.sqs.resize(tableRadix);
+                for (const Combo& c : desc.combos) {
+                    if (c.normalRank >= tableRadix) continue;
+                    for (size_t k = 0; k < c.squares.size() && k < 6; ++k)
+                        gr.sqs[c.normalRank].sq[k] = c.squares[k];
                 }
-                row.end = (uint32_t)gr.reverse.size();
+
+                gr.rows.resize(tableRadix);
+                gr.moves.assign(size_t(tableRadix) * n * 90, kNoRank);
+                for (uint32_t r = 0; r < tableRadix; ++r) {
+                    const uint8_t* squares = gr.sqs[r].sq;
+                    auto& row = gr.rows[r];
+                    auto key = [&](int slot, int sq) -> uint32_t {
+                        uint8_t sorted[6];
+                        for (int k = 0; k < n; ++k) sorted[k] = squares[k];
+                        if (slot >= 0) {
+                            sorted[slot] = (uint8_t)sq;
+                            int a = slot, b = slot + 1;
+                            while (a && desc.pieceType[a - 1] == desc.pieceType[slot]) --a;
+                            while (b < n && desc.pieceType[b] == desc.pieceType[slot]) ++b;
+                            std::sort(sorted + a, sorted + b);
+                            for (int k = a + 1; k < b; ++k)
+                                if (sorted[k] == sorted[k - 1]) return kNoRank;
+                        }
+                        uint32_t raw = 0;
+                        for (int k = 0; k < n; ++k) {
+                            const uint8_t t = piece_type(desc.pieceType[k]);
+                            const int cid = lut.table[side && is_black_restricted(t)][t][sorted[k]];
+                            if (cid < 0) return kNoRank;
+                            raw += (uint32_t)cid * desc.multiplier[k];
+                        }
+                        return raw < desc.lookup.size() ? desc.lookup[raw] : kNoRank;
+                    };
+                    row.mirror = (uint16_t)(key(-1, 0) >> 16);
+                    row.begin = (uint32_t)gr.reverse.size();
+                    for (int k = 0; k < n; ++k) {
+                        const int to = squares[k];
+                        const uint8_t type = piece_type(desc.pieceType[k]);
+                        auto step = [&](int from, int blocker = -1) {
+                            const uint32_t pair = gr.moves[(size_t(r) * n + k) * 90 + from];
+                            if (pair != kNoRank)
+                                gr.reverse.push_back({pair, (uint8_t)from, (uint8_t)to, (int8_t)blocker});
+                        };
+                        for (int sq = 0; sq < 90; ++sq) {
+                            bool dup = false;
+                            for (int z = 0; z < n; ++z) if (squares[z] == sq) { dup = true; break; }
+                            if (!dup) gr.moves[(size_t(r) * n + k) * 90 + sq] = key(k, sq);
+                        }
+                        switch (type) {
+                        case QK:
+                            for (int j = 0; j < g.kingAdjCount[to]; ++j) step(g.kingAdj[to][j]);
+                            break;
+                        case QA:
+                            for (int j = 0; j < g.advisorAdjCount[to]; ++j) step(g.advisorAdj[to][j]);
+                            break;
+                        case QB:
+                            for (int j = 0; j < g.bishopCount[to]; ++j) {
+                                const auto v = g.bishop[to][j];
+                                step(v.to, v.eye);
+                            }
+                            break;
+                        case QN:
+                            for (int j = 0; j < g.knightCount[to]; ++j) {
+                                const int from = g.knight[to][j].to;
+                                const int leg = from + ((rank_of(to) - rank_of(from)) / 2) * 9
+                                                     + (file_of(to) - file_of(from)) / 2;
+                                step(from, leg);
+                            }
+                            break;
+                        case QR: case QC:
+                            for (int d = 0; d < 4; ++d)
+                                for (int j = 0; j < g.rayLen[to][d]; ++j) step(g.ray[to][d][j], -2);
+                            break;
+                        case QP: {
+                            const int from = to + (side == kRed ? -9 : 9);
+                            if (from >= 0 && from < 90) step(from);
+                            if (g.pawnCrossed[side][to]) {
+                                if (file_of(to) > 0) step(to - 1);
+                                if (file_of(to) < 8) step(to + 1);
+                            }
+                            break;
+                        }
+                        }
+                    }
+                    row.end = (uint32_t)gr.reverse.size();
+                }
             }
 
             // Build color-flip + mirror_tb rank mapping for symmetric materials.

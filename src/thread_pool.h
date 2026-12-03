@@ -33,6 +33,10 @@
 #include <windows.h>
 #endif
 
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
+
 namespace xq {
 
 // ---------------------------------------------------------------------------
@@ -454,6 +458,84 @@ inline void parallel_zero_bytes(void* ptr, size_t bytes, int threads = 0) {
 // parallel first-touch and instant VirtualFree physical RAM return).
 // On non-Windows or heap fallback, large zero-init runs in parallel.
 // ---------------------------------------------------------------------------
+#ifdef _WIN32
+// Reuse a reserved Windows address range while returning committed pages
+// immediately when each table phase releases its buffer.
+class LargeBufArena {
+    struct Span { size_t offset; size_t bytes; };
+    static constexpr size_t kAlignment = 64u << 10;
+    static constexpr size_t kMaxAllocations = 2048;
+    std::mutex mutex_;
+    std::atomic<uint8_t*> base_{nullptr};
+    size_t capacity_ = 0;
+    size_t live_ = 0;
+    std::vector<Span> free_;
+
+    static size_t align_up(size_t bytes) {
+        return bytes > SIZE_MAX - (kAlignment - 1) ? 0 : (bytes + kAlignment - 1) & ~(kAlignment - 1);
+    }
+public:
+    static LargeBufArena& instance() {
+        static auto* arena = new LargeBufArena;
+        return *arena;
+    }
+    void reserve(size_t bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (base_.load(std::memory_order_relaxed)) return;
+        capacity_ = align_up(bytes);
+        if (!capacity_) return;
+        free_.reserve(kMaxAllocations + 1);
+        auto* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, capacity_, MEM_RESERVE, PAGE_NOACCESS));
+        if (!base) return;
+        free_.push_back({0, capacity_});
+        base_.store(base, std::memory_order_release);
+    }
+    void* allocate(size_t bytes) {
+        auto* base = base_.load(std::memory_order_acquire);
+        if (!base) return nullptr;
+        bytes = align_up(bytes);
+        if (!bytes) return nullptr;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (live_ == kMaxAllocations) return nullptr;
+        for (auto it = free_.begin(); it != free_.end(); ++it) {
+            if (it->bytes < bytes) continue;
+            void* p = VirtualAlloc(base + it->offset, bytes, MEM_COMMIT, PAGE_READWRITE);
+            if (!p) return nullptr;
+            it->offset += bytes;
+            it->bytes -= bytes;
+            if (!it->bytes) free_.erase(it);
+            ++live_;
+            return p;
+        }
+        return nullptr;
+    }
+    bool release(void* ptr, size_t bytes) {
+        const auto* base = base_.load(std::memory_order_acquire);
+        const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+        const uintptr_t start = reinterpret_cast<uintptr_t>(base);
+        if (!base || p < start || p - start >= capacity_) return false;
+        const size_t offset = p - start;
+        bytes = align_up(bytes);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!VirtualFree(ptr, bytes, MEM_DECOMMIT)) return true;
+        --live_;
+        auto it = std::lower_bound(free_.begin(), free_.end(), offset,
+                                   [](const Span& span, size_t value) { return span.offset < value; });
+        if (it != free_.begin() && (it - 1)->offset + (it - 1)->bytes == offset) {
+            --it;
+            it->bytes += bytes;
+        } else {
+            it = free_.insert(it, {offset, bytes});
+        }
+        if (it + 1 != free_.end() && it->offset + it->bytes == (it + 1)->offset) {
+            it->bytes += (it + 1)->bytes;
+            free_.erase(it + 1);
+        }
+        return true;
+    }
+};
+#endif
+
 template<class T>
 class LargeBuf {
     T* ptr_ = nullptr;
@@ -480,10 +562,16 @@ public:
     void reset() {
         if (ptr_) {
 #ifdef _WIN32
-            if (valloc_) VirtualFree(ptr_, 0, MEM_RELEASE);
+            if (valloc_) {
+                if (!LargeBufArena::instance().release(ptr_, count_ * sizeof(T))) VirtualFree(ptr_, 0, MEM_RELEASE);
+            }
             else _aligned_free(ptr_);
 #else
-            std::free(ptr_);
+#ifdef __linux__
+            if (valloc_) munmap(ptr_, count_ * sizeof(T));
+            else
+#endif
+                std::free(ptr_);
 #endif
             ptr_ = nullptr;
             count_ = 0;
@@ -494,6 +582,7 @@ public:
     bool allocate(size_t n, bool zeroInit = true, int zeroThreads = 0) {
         reset();
         if (n == 0) return true;
+        if (n > SIZE_MAX / sizeof(T)) return false;
         const size_t bytes = n * sizeof(T);
 #ifdef _WIN32
         static const size_t lpMin = []() -> size_t {
@@ -520,7 +609,8 @@ public:
             // Standard 4 KiB VirtualAlloc: 64 KiB aligned, OS-guaranteed zero pages
             // (eliminates single-threaded memset stall), and VirtualFree returns RAM
             // to the OS immediately between table phases.
-            void* p = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            void* p = LargeBufArena::instance().allocate(bytes);
+            if (!p) p = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             if (p) {
                 ptr_ = static_cast<T*>(p);
                 count_ = n;
@@ -536,6 +626,21 @@ public:
         valloc_ = false;
         return true;
 #else
+#ifdef __linux__
+        if (bytes >= (4u << 20)) {
+            void* mapped = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mapped != MAP_FAILED) {
+#ifdef MADV_HUGEPAGE
+                madvise(mapped, bytes, MADV_HUGEPAGE);
+#endif
+                ptr_ = static_cast<T*>(mapped);
+                count_ = n;
+                valloc_ = true;
+                return true;
+            }
+        }
+#endif
         void* p = nullptr;
         if (posix_memalign(&p, 64, bytes) != 0 || !p) return false;
         if (zeroInit) parallel_zero_bytes(p, bytes, zeroThreads);

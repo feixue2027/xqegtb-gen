@@ -152,7 +152,7 @@ std::string format_info_board_text(const Board& b, int stream);
 
 // Helper shared with backends: build precomputed direct CaptureTarget[16] for a table.
 void build_capture_targets(const MaterialSignature& sig, DepStore& deps, int threads,
-                           CaptureTarget out[16]);
+                           CaptureTarget out[16], bool wdlOnly = false);
 
 // Helper shared with backends: check if a file exists and is non-empty.
 bool file_exists_nonempty(const std::string& path);
@@ -192,7 +192,7 @@ bool seed_repetition_dtm_from_wdl_fn(
 bool refine_repetition_dtm_fast(const RetroLayout& layout,
                                 uint16_t* dtmPlanes[2], bool singleStream,
                                 bool thinkDoubleChase,
-                                const std::function<uint16_t(uint8_t, int, const Board&)>& capture,
+                                const std::function<uint16_t(uint8_t, int, const RetroLayout::Position&, int, int)>& capture,
                                 int threads);
 
 class Generator {

@@ -39,6 +39,36 @@ struct DepTable {
     // Backing 1: uncompressed u16 planes in RAM (stream 0; stream 1 only if !symmetric).
     bool inRam = false;
     LargeBuf<uint16_t> ram[2];
+    LargeBuf<uint8_t> ram8[2];
+    bool narrow = false;
+    bool wdlOnly = false;
+
+    uint64_t ram_bytes() const {
+        return (symmetric ? 1u : 2u) * (wdlOnly ? (count + 3) / 4 : count * (narrow ? 1u : 2u));
+    }
+    static bool encode_narrow(uint16_t word, uint8_t& out) {
+        if (word == 0xFFFFu) { out = 0x80u; return true; }
+        if ((word & ~0x087Fu) || word == 0x0800u) return false;
+        out = uint8_t((word & 0x7Fu) | ((word & 0x0800u) >> 4));
+        return true;
+    }
+    static uint8_t wdl_class(uint16_t word) {
+        return word == 0xFFFFu ? 3 : (!word ? 0 : ((word & kWin) ? 2 : 1));
+    }
+    uint16_t ram_entry(int stream, uint64_t index) const {
+        if (wdlOnly) {
+            constexpr uint16_t words[] = {0, 1, kWin | 2, 0xFFFFu};
+            return words[(ram8[stream][index / 4] >> (2 * (index % 4))) & 3u];
+        }
+        if (!narrow) return ram[stream][index];
+        const uint8_t word = ram8[stream][index];
+        return word == 0x80u ? 0xFFFFu : uint16_t((word & 0x7Fu) | ((word & 0x80u) << 4));
+    }
+    void prefetch_entry(int stream, uint64_t index) const {
+        if (wdlOnly) prefetch_r(&ram8[stream][index / 4]);
+        else if (narrow) prefetch_r(&ram8[stream][index]);
+        else prefetch_r(&ram[stream][index]);
+    }
 
     // Backing 2: LZ4-chunked temp file (`tmp/dep_<NAME>.lz4`) served via DepStore LRU.
     bool onDisk = false;
@@ -117,6 +147,10 @@ public:
     // Register a table's refcount (how many ungenerated parents directly depend on it).
     void set_refcount(uint64_t key, int refs);
     void register_disk_path(uint64_t key, const std::string& lzdtmPath);
+    const std::string* disk_path(uint64_t key) const {
+        const auto it = diskPaths_.find(key);
+        return it == diskPaths_.end() ? nullptr : &it->second;
+    }
 
     // Find an already-loaded dependency table (nullptr if not loaded).
     const DepTable* find(uint64_t key) const;
@@ -125,7 +159,7 @@ public:
     uint64_t lru_budget_bytes() const { return lruBudgetBytes_; }
 
     // Ensure a dependency is loaded (from disk `.lzdtm` if not in memory yet).
-    const DepTable* ensure_loaded(const MaterialSignature& canonSig, int threads);
+    const DepTable* ensure_loaded(const MaterialSignature& canonSig, int threads, bool wdlOnly = false);
 
     // Store a freshly generated table's DTM directly from RAM buffers (takes ownership
     // if kept in RAM, or immediately spills to LZ4 cache if over budget).
@@ -137,11 +171,11 @@ public:
     // (used by Pawn Slicer / Bitmap / External backends that never hold full DTM in RAM).
     bool store_from_lzdtm_file(const MaterialSignature& canonSig, bool symmetric,
                                const RankConfig& cfg, const std::string& lzdtmPath,
-                               int refCount, int threads);
+                               int refCount, int threads, bool wdlOnly = false);
 
     // Decrement refcount for all direct children of `parentSig`; evicts any child
     // whose refcount drops to 0.
-    void release_children(const MaterialSignature& parentSig);
+    void release_children(const MaterialSignature& parentSig, bool exclusiveOnly = false);
 
     // Probe a single DTM value from `dep` (handles RAM vs LZ4-LRU and symmetric folding).
     uint16_t probe(const DepTable& dep, int stream, uint64_t index);

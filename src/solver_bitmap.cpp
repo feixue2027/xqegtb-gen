@@ -333,7 +333,7 @@ public:
 
 // ---------------------------------------------------------------------------
 // Core Wu-Beal 4-bit Bitmap Engine (non-rep DTC / DTM and rep direct-DTC)
-// Peak RAM: 5 bits/stream (valid, win, loss, curFrontier, nextFrontier)
+// Peak RAM: 3 bits/stream (packed outcome, next frontier)
 //           = 1.25 B/index (2-stream) or 0.625 B/index (symmetric 1-stream).
 // ---------------------------------------------------------------------------
 template<bool SingleStream>
@@ -351,16 +351,32 @@ bool wu_beal_solve(const RetroLayout& layout,
     const uint64_t count = layout.count;
     const size_t bmBytes = (size_t)((count + 7) / 8);
 
-    LargeBuf<std::atomic<uint8_t>> curF[kStreams], nextF[kStreams];
+    LargeBuf<std::atomic<uint8_t>> frontierBits[kStreams];
     for (int s = 0; s < kStreams; ++s) {
-        if (buildValid && !valid[s].allocate(bmBytes, true)) { errOut = "OOM valid bm"; return false; }
-        if (!win[s].allocate(bmBytes, true) || !loss[s].allocate(bmBytes, true) ||
-            !curF[s].allocate(bmBytes, true) || !nextF[s].allocate(bmBytes, true)) {
+        if (!win[s].allocate(bmBytes, false) || !loss[s].allocate(bmBytes, false)) {
             errOut = "OOM wu-beal bitmaps";
             return false;
         }
+        // Two outcome bits encode unknown (00), win, loss, and illegal (11).
+        fast_parallel_for(0, bmBytes, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+            for (uint64_t i = lo; i < hi; ++i) {
+                const uint8_t illegal = buildValid ? uint8_t(0xFFu)
+                    : uint8_t(~valid[s][i].load(std::memory_order_relaxed));
+                win[s][i].store(illegal, std::memory_order_relaxed);
+                loss[s][i].store(illegal, std::memory_order_relaxed);
+            }
+        });
+        valid[s].reset();
         deltasOut[s].clear();
     }
+    for (auto& frontier : frontierBits) {
+        if (!frontier.allocate(bmBytes, true)) { errOut = "OOM bitmap frontier"; return false; }
+    }
+
+    auto mark_valid = [&](int side, uint64_t index) {
+        bm_atomic_clear(win[side].data(), index);
+        bm_atomic_clear(loss[side].data(), index);
+    };
 
     auto fast_capture = [&](uint8_t piece, int childStream,
                             const RetroLayout::Position& pos, int from, int to) -> uint16_t {
@@ -419,7 +435,7 @@ bool wu_beal_solve(const RetroLayout& layout,
                                     ss.invalid = 1;
                                     continue;
                                 }
-                                if (buildValid) bm_set(reinterpret_cast<uint8_t*>(valid[s].data()), i);
+                                if (buildValid) mark_valid(s, i);
                                 uint32_t moves[256];
                                 const int nm = layout.gen_pseudo_pos(p, s, moves, 256);
                                 for (int k = 0; k < nm; ++k) {
@@ -527,10 +543,7 @@ bool wu_beal_solve(const RetroLayout& layout,
                         for (int s = 0; s < kStreams; ++s) {
                             if (!okBoard || face || layout.in_check(p, p.occupied, s ^ 1, b.kingPos[s ^ 1]))
                                 continue;
-                            if (buildValid) {
-                                uint8_t* vb = reinterpret_cast<uint8_t*>(valid[s].data());
-                                bm_set(vb, i);
-                            }
+                            if (buildValid) mark_valid(s, i);
                             uint16_t shortest = 0, longest = 0;
                             bool blocked = false, hasQuiet = false;
                             uint32_t moves[256];
@@ -608,22 +621,23 @@ bool wu_beal_solve(const RetroLayout& layout,
             seedWin[s][d].consume([&](uint64_t idx) {
                 if (!bm_atomic_get(win[s].data(), idx) && !bm_atomic_get(loss[s].data(), idx)) {
                     bm_atomic_set(win[s].data(), idx);
-                    bm_atomic_set(curF[s].data(), idx);
+                    bm_atomic_set(frontierBits[s].data(), idx);
                 }
             });
             seedLoss[s][d].consume([&](uint64_t idx) {
                 if (!bm_atomic_get(win[s].data(), idx) && !bm_atomic_get(loss[s].data(), idx)) {
                     bm_atomic_set(loss[s].data(), idx);
-                    bm_atomic_set(curF[s].data(), idx);
+                    bm_atomic_set(frontierBits[s].data(), idx);
                 }
             });
         }
 
         // Write settled WIN and LOSS deltas for layer `d` to disk (sorted gap-varint!).
+        const DeltaLayer* layers[2][kStreams] = {};
         bool anyCur = false;
         for (int s = 0; s < kStreams; ++s) {
-            // Quick check if curF[s] has any set bit
-            const uint8_t* fb = reinterpret_cast<const uint8_t*>(curF[s].data());
+            // Quick check if frontierBits[s] has any set bit
+            const uint8_t* fb = reinterpret_cast<const uint8_t*>(frontierBits[s].data());
             bool hasBit = false;
             for (size_t i = 0; i < bmBytes; ++i) if (fb[i]) { hasBit = true; break; }
             if (!hasBit) continue;
@@ -638,22 +652,25 @@ bool wu_beal_solve(const RetroLayout& layout,
 
             auto lw = std::make_unique<DeltaLayer>();
             if (!lw->write_from_frontier(tmpPrefix + "_dw" + char('0' + s) + "_" + std::to_string(d) + ".dlt",
-                                         winCode, curF[s].data(), win[s].data(), true, count)) {
+                                         winCode, frontierBits[s].data(), win[s].data(), true, count)) {
                 errOut = "write delta win layer failed"; return false;
             }
             if (lw->count > 0) {
                 if (isRepDtc && std::min<uint32_t>(d, 0x3FCu) > maxDirect) maxDirect = std::min<uint32_t>(d, 0x3FCu);
+                layers[0][s] = lw.get();
                 deltasOut[s].push_back(std::move(lw));
             }
             auto ll = std::make_unique<DeltaLayer>();
             if (!ll->write_from_frontier(tmpPrefix + "_dl" + char('0' + s) + "_" + std::to_string(d) + ".dlt",
-                                         lossCode, curF[s].data(), win[s].data(), false, count)) {
+                                         lossCode, frontierBits[s].data(), win[s].data(), false, count)) {
                 errOut = "write delta loss layer failed"; return false;
             }
             if (ll->count > 0) {
                 if (isRepDtc && std::min<uint32_t>(d, 0x3FCu) > maxDirect) maxDirect = std::min<uint32_t>(d, 0x3FCu);
+                layers[1][s] = ll.get();
                 deltasOut[s].push_back(std::move(ll));
             }
+            frontierBits[s].zero_all(threads);
         }
 
         if (!anyCur) {
@@ -667,145 +684,140 @@ bool wu_beal_solve(const RetroLayout& layout,
             continue;
         }
 
-        // Propagate curF[s] -> nextF[pred] in TWO strict passes so `win` stays
-        // strictly <= d while verifying candidate losses (eliminates any race
-        // between d+1 wins and d+1 loss checks, even in SingleStream mode!):
-        //   Pass 1: WIN children in curF -> verify candidate LOSSes against win(<=d)
-        //   Pass 2: LOSS children in curF -> mark new WINs at d+1
+        // Keep win states fixed at distance d until all candidate losses are checked.
         for (int pass = 0; pass < 2; ++pass) {
-            const bool wantWinChild = (pass == 0);
+            const bool wantWinChild = pass == 0;
             for (int s = 0; s < kStreams; ++s) {
                 const int pred = SingleStream ? 0 : (s ^ 1);
-                std::atomic<uint64_t> nextWord{0};
+                auto* pWin = win[pred].data();
+                auto* pLoss = loss[pred].data();
+                auto* pNextF = frontierBits[pred].data();
+                const auto* childWin = win[s].data();
+                const auto* childLoss = loss[s].data();
+                const auto* layer = layers[pass][s];
+                if (!layer) continue;
+                DeltaLayer::Reader reader;
+                reader.open(*layer);
+                std::mutex readMutex;
+                parallel_workers(int(std::min<uint64_t>(threads, (layer->count + 511) / 512)), [&](int) {
+                    uint64_t batch[512];
+                    auto visit = [&](uint64_t pi) {
+                        if (bm_atomic_get(pWin, pi) || bm_atomic_get(pLoss, pi)) return;
+                        if (wantWinChild) {
+                            bm_atomic_set(pNextF, pi);
+                        } else if (d == kDistance) {
+                            overflow.store(true, std::memory_order_relaxed);
+                        } else if (bm_atomic_set(pWin, pi)) {
+                            bm_atomic_set(pNextF, pi);
+                        }
+                    };
+                    for (;;) {
+                        size_t n = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(readMutex);
+                            while (n < 512 && reader.curIdx != UINT64_MAX) {
+                                batch[n++] = reader.curIdx;
+                                reader.advance();
+                            }
+                        }
+                        if (!n) break;
+                        for (size_t i = 0; i < n; ++i) {
+                            if (SingleStream) layout.predecessors_sym(batch[i], visit);
+                            else layout.predecessors(batch[i], pred, visit);
+                        }
+                    }
+                });
+                if (reader.readCount != layer->count) {
+                    errOut = "read bitmap frontier delta failed";
+                    return false;
+                }
+                if (!wantWinChild) continue;
 
-                parallel_workers(threads, [&](int) {
+                // Before this pass, frontierBits contains only candidates for this stream.
+                fast_parallel_for(0, nWords, 64, threads, [&](uint64_t lo, uint64_t hi) {
                     std::vector<std::pair<uint32_t, uint64_t>> delayed;
-                    const uint8_t* fBytes = reinterpret_cast<const uint8_t*>(curF[s].data());
-                    const uint8_t* wBytes = reinterpret_cast<const uint8_t*>(win[s].data());
-                    const auto* pValid = valid[pred].data();
-                    auto* pWin = win[pred].data();
-                    auto* pLoss = loss[pred].data();
-                    auto* pNextF = nextF[pred].data();
-                    const auto* oppWin = win[SingleStream ? 0 : s].data();
-
-                    constexpr uint64_t wordBatch = 64;
-                    for (uint64_t wStart; (wStart = nextWord.fetch_add(wordBatch, std::memory_order_relaxed)) < nWords;) {
-                        const uint64_t wStop = std::min(nWords, wStart + wordBatch);
-                        for (uint64_t w = wStart; w < wStop; ++w) {
-                            uint64_t fw = 0;
-                            const size_t boff = (size_t)(w * 8);
-                            const size_t rem = std::min<size_t>(8, bmBytes - boff);
-                            std::memcpy(&fw, fBytes + boff, rem);
-                            if (!fw) continue;
-                            uint64_t ww = 0;
-                            std::memcpy(&ww, wBytes + boff, rem);
-                            uint64_t mask = wantWinChild ? (fw & ww) : (fw & ~ww);
-                            if (!mask) continue;
-                            const uint64_t base = w * 64;
-                            while (mask) {
-                                const unsigned bit = ctz64(mask);
-                                mask &= mask - 1;
-                                const uint64_t idx = base + bit;
-                                if (idx >= count) break;
-
-                                uint64_t preds[256];
-                                int np = 0;
-                                auto collect = [&](uint64_t pi) {
-                                    if (np < 256) {
-                                        preds[np++] = pi;
-                                        prefetch_r(&pValid[pi >> 3]);
-                                        prefetch_w(&pWin[pi >> 3]);
-                                        prefetch_w(&pLoss[pi >> 3]);
-                                    }
-                                };
-                                if (SingleStream) layout.predecessors_sym(idx, collect);
-                                else layout.predecessors(idx, pred, collect);
-
-                                if (!wantWinChild) {
-                                    for (int k = 0; k < np; ++k) {
-                                        const uint64_t pi = preds[k];
-                                        if (!bm_atomic_get(pValid, pi) ||
-                                            bm_atomic_get(pWin, pi) ||
-                                            bm_atomic_get(pLoss, pi)) continue;
-                                        if (d == kDistance) { overflow.store(true, std::memory_order_relaxed); continue; }
-                                        if (bm_atomic_set(pWin, pi)) {
-                                            bm_atomic_set(pNextF, pi);
-                                        }
-                                    }
-                                } else {
-                                    for (int k = 0; k < np; ++k) {
-                                        const uint64_t pi = preds[k];
-                                        if (!bm_atomic_get(pValid, pi) ||
-                                            bm_atomic_get(pWin, pi) ||
-                                            bm_atomic_get(pLoss, pi)) continue;
-
-                                        RetroLayout::Position pp;
-                                        layout.decode<true>(pi, pp);
-                                        const Board& pb = pp.board;
-                                        uint32_t moves[256];
-                                        const int nm = layout.gen_pseudo_pos(pp, pred, moves, 256);
-                                        bool allWin = true;
-                                        uint16_t capLongest = 0;
-                                        for (int j = 0; j < nm; ++j) {
-                                            const uint32_t m = moves[j];
-                                            const int from = move_from(m), to = move_to(m);
-                                            const uint8_t cap = pb.sq[to];
-                                            Squares after = pp.occupied;
-                                            after.toggle(from);
-                                            if (!cap) after.toggle(to);
-                                            const uint8_t pc = pb.sq[from], tp = piece_type(pc);
-                                            const int king = (tp == QK) ? to : pb.kingPos[pred];
-                                            if (layout.in_check(pp, after, pred, king, cap ? to : -1)) continue;
-                                            if (cap) {
-                                                const uint16_t code = fast_capture(cap, pred ^ 1, pp, from, to);
-                                                if (code == 0 || code == kBlocked || !(code & kWin)) {
-                                                    allWin = false; break;
-                                                }
-                                                if (forDtm) capLongest = std::max(capLongest, uint16_t(code & kDistance));
-                                            } else {
-                                                const uint64_t ch = SingleStream
-                                                    ? layout.quiet_child_sym(pp, m)
-                                                    : layout.quiet_child(pi, pp, m);
-                                                if (ch >= count || !bm_atomic_get(oppWin, ch)) {
-                                                    allWin = false; break;
-                                                }
-                                            }
-                                        }
-                                        if (!allWin) continue;
-                                        const uint32_t finalD = std::max<uint32_t>(d, forDtm ? capLongest : 0u) + 1u;
-                                        if (finalD > kDistance) { overflow.store(true, std::memory_order_relaxed); continue; }
-                                        if (finalD == d + 1) {
-                                            if (bm_atomic_set(pLoss, pi)) bm_atomic_set(pNextF, pi);
-                                        } else {
-                                            delayed.push_back({finalD, pi});
-                                        }
-                                    }
-                                }
+                    for (uint64_t w = lo; w < hi; ++w) {
+                        const size_t off = size_t(w * 8);
+                        const size_t len = std::min<size_t>(8, bmBytes - off);
+                        uint64_t mask = 0;
+                        for (size_t b = 0; b < len; ++b) {
+                            mask |= uint64_t(pNextF[off + b].load(std::memory_order_relaxed)) << (b * 8);
+                            pNextF[off + b].store(0, std::memory_order_relaxed);
+                        }
+                        while (mask) {
+                            const uint64_t pi = w * 64 + ctz64(mask);
+                            mask &= mask - 1;
+                            RetroLayout::Position pp;
+                            layout.decode<true>(pi, pp);
+                            uint32_t moves[256];
+                            const int nm = layout.gen_pseudo_pos(pp, pred, moves, 256);
+                            auto legal = [&](int from, int to, uint8_t cap) {
+                                Squares after = pp.occupied;
+                                after.toggle(from);
+                                if (!cap) after.toggle(to);
+                                const int king = piece_type(pp.board.sq[from]) == QK ? to : pp.board.kingPos[pred];
+                                return !layout.in_check(pp, after, pred, king, cap ? to : -1);
+                            };
+                            bool allWin = true;
+                            for (int j = 0; j < nm; ++j) {
+                                const int to = move_to(moves[j]);
+                                if (pp.board.sq[to]) continue;
+                                const uint64_t ch = SingleStream ? layout.quiet_child_sym(pp, moves[j])
+                                                                 : layout.quiet_child(pi, pp, moves[j]);
+                                if (ch < count && bm_atomic_get(childWin, ch) && !bm_atomic_get(childLoss, ch)) continue;
+                                if (legal(move_from(moves[j]), to, 0)) { allWin = false; break; }
+                            }
+                            if (!allWin) continue;
+                            uint16_t capLongest = 0;
+                            for (int j = 0; j < nm; ++j) {
+                                const int from = move_from(moves[j]), to = move_to(moves[j]);
+                                const uint8_t cap = pp.board.sq[to];
+                                if (!cap || !legal(from, to, cap)) continue;
+                                const uint16_t code = fast_capture(cap, pred ^ 1, pp, from, to);
+                                if (code == 0 || code == kBlocked || !(code & kWin)) { allWin = false; break; }
+                                if (forDtm) capLongest = std::max(capLongest, uint16_t(code & kDistance));
+                            }
+                            if (!allWin) continue;
+                            const uint32_t finalD = std::max<uint32_t>(d, capLongest) + 1u;
+                            if (finalD > kDistance) {
+                                overflow.store(true, std::memory_order_relaxed);
+                            } else if (finalD == d + 1) {
+                                bm_atomic_set(pLoss, pi);
+                                bm_atomic_set(pNextF, pi);
+                            } else {
+                                delayed.push_back({finalD, pi});
                             }
                         }
                     }
                     if (!delayed.empty()) {
                         std::lock_guard<std::mutex> lk(bucketMtx[pred]);
-                        for (const auto& pr : delayed) {
-                            uint64_t idx = pr.second;
-                            seedLoss[pred][pr.first].push_batch(&idx, 1);
-                        }
+                        for (const auto& pr : delayed) seedLoss[pred][pr.first].push_batch(&pr.second, 1);
                     }
                 });
             }
         }
 
-        // Swap curF <-> nextF and zero nextF for next layer.
-        for (int s = 0; s < kStreams; ++s) {
-            std::swap(curF[s], nextF[s]);
-            std::memset(nextF[s].data(), 0, bmBytes);
-        }
+
     }
 
     if (maxDirectOut) *maxDirectOut = maxDirect;
     if (overflow.load(std::memory_order_relaxed)) {
         errOut = "retrograde distance overflow (bitmap solve)";
         return false;
+    }
+    for (int s = 0; s < kStreams; ++s) frontierBits[s].reset();
+    for (int s = 0; s < kStreams; ++s) {
+        if (!valid[s].allocate(bmBytes, false)) { errOut = "OOM bitmap output validity"; return false; }
+        fast_parallel_for(0, bmBytes, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+            for (uint64_t i = lo; i < hi; ++i) {
+                const uint8_t w = win[s][i].load(std::memory_order_relaxed);
+                const uint8_t l = loss[s][i].load(std::memory_order_relaxed);
+                const uint8_t ok = uint8_t(~(w & l));
+                valid[s][i].store(ok, std::memory_order_relaxed);
+                win[s][i].store(w & ok, std::memory_order_relaxed);
+                loss[s][i].store(l & ok, std::memory_order_relaxed);
+            }
+        });
     }
     return true;
 }
@@ -1822,12 +1834,6 @@ bool run_backend_bitmap(const MaterialSignature& sig, const RankConfig& cfg,
             if (!ct.dep) return 0xFFFFu;
             return deps.probe_capture(*ct.dep, childStream, ct.flipped, layout, pos, from, to);
         };
-        auto boardCap = [&](uint8_t piece, int childStream, const Board& childBoard) -> uint16_t {
-            const auto& ct = capTargets[piece];
-            if (ct.isKing) return 1;
-            if (!ct.dep) return 0xFFFFu;
-            return deps.probe_board(*ct.dep, childStream, ct.flipped, childBoard);
-        };
         auto isValidFn = [&](int s, uint64_t i) -> bool {
             return bm_atomic_get(valid[s].data(), i);
         };
@@ -1851,7 +1857,7 @@ bool run_backend_bitmap(const MaterialSignature& sig, const RankConfig& cfg,
         prof_mark("bm:dtm-seed");
 
         uint16_t* dtmPtrs[2] = {dtm[0].data(), sym ? nullptr : dtm[1].data()};
-        if (!refine_repetition_dtm_fast(layout, dtmPtrs, sym, genCfg.thinkDoubleChase, boardCap, threads)) {
+        if (!refine_repetition_dtm_fast(layout, dtmPtrs, sym, genCfg.thinkDoubleChase, fastCap, threads)) {
             errOut = "bitmap repetition DTM refine failed"; return false;
         }
         prof_mark("bm:dtm-ref");

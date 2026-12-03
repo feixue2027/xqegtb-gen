@@ -2,6 +2,7 @@
 #include "generator.h"
 #include "dtm_repetition.h"
 #include "invalid_pack.h"
+#include "lz4.h"
 #include "pawn_slicer.h"
 #include "solver_bitmap.h"
 #include "solver_external.h"
@@ -26,6 +27,7 @@
 #include <windows.h>
 #else
 #include <sys/statvfs.h>
+#include <unistd.h>
 #endif
 
 namespace xq {
@@ -44,7 +46,7 @@ bool prof_enabled() {
 
 void prof_mark(const char* tag) {
     if (!prof_enabled()) return;
-    static std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+    static thread_local std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();
     const double ms = std::chrono::duration<double, std::milli>(now - last).count();
     std::fprintf(stderr, "[prof] %-14s %9.1f ms\n", tag, ms);
@@ -87,7 +89,7 @@ std::string format_info_board_text(const Board& b, int stream) {
 }
 
 void build_capture_targets(const MaterialSignature& sig, DepStore& deps, int threads,
-                           CaptureTarget out[16]) {
+                           CaptureTarget out[16], bool wdlOnly) {
     for (int pc = 0; pc < 16; ++pc) out[pc] = {};
     for (int side = 0; side < 2; ++side) {
         for (uint8_t pt = 1; pt <= 7; ++pt) {
@@ -110,7 +112,7 @@ void build_capture_targets(const MaterialSignature& sig, DepStore& deps, int thr
             if (!has) continue;
             bool flipped = false;
             const MaterialSignature canon = canonical_material(red, &flipped);
-            out[pc].dep = deps.ensure_loaded(canon, threads);
+            out[pc].dep = deps.ensure_loaded(canon, threads, wdlOnly);
             out[pc].flipped = flipped;
         }
     }
@@ -323,6 +325,88 @@ struct RetroSeed {
     }
 };
 
+// One cache line holds the bits and its global prefix. Indices exposed to
+// move generation and file writers remain in the canonical on-disk order.
+class PositionRank {
+    struct alignas(64) Block { uint64_t prefix; uint64_t bits[7]; };
+    static_assert(sizeof(Block) == 64, "rank block must fit a cache line");
+    LargeBuf<Block> blocks_;
+    uint64_t size_ = 0;
+
+public:
+    template<class Included>
+    bool build(uint64_t count, int threads, Included included) {
+        const uint64_t blocks = (count + 447) / 448;
+        if (!blocks_.allocate(size_t(blocks), false)) return false;
+        fast_parallel_for(0, blocks, 128, threads, [&](uint64_t lo, uint64_t hi) {
+            for (uint64_t b = lo; b < hi; ++b) {
+                auto& row = blocks_[b];
+                row = {};
+                const uint64_t base = b * 448;
+                const uint64_t end = std::min<uint64_t>(448, count - base);
+                for (uint64_t j = 0; j < end; ++j) {
+                    if (!included(base + j)) continue;
+                    row.bits[j / 64] |= uint64_t(1) << (j % 64);
+                    ++row.prefix;
+                }
+            }
+        });
+        size_ = 0;
+        for (uint64_t b = 0; b < blocks; ++b) {
+            auto& prefix = blocks_[b].prefix;
+            const uint64_t local = prefix;
+            prefix = size_;
+            size_ += local;
+        }
+        return true;
+    }
+    void reset() { blocks_.reset(); size_ = 0; }
+    uint64_t size() const { return size_; }
+    uint64_t bytes() const { return blocks_.size() * sizeof(Block); }
+    uint64_t slot(uint64_t index) const {
+        const auto& row = blocks_[index / 448];
+        const unsigned offset = unsigned(index % 448);
+        const unsigned word = offset / 64;
+        const uint64_t bit = uint64_t(1) << (offset % 64);
+        if (!(row.bits[word] & bit)) return UINT64_MAX;
+        uint64_t rank = row.prefix + popcnt64(row.bits[word] & (bit - 1));
+        for (unsigned i = 0; i < word; ++i) rank += popcnt64(row.bits[i]);
+        return rank;
+    }
+};
+
+// Preserve the invalid sentinel when illegal positions have no backing word.
+template<bool Indexed>
+struct DtmPlaneView {
+    uint16_t* words = nullptr;
+    const PositionRank* rank = nullptr;
+
+    struct Reference {
+        uint16_t* word;
+        operator uint16_t() const { return word ? *word : 0xFFFFu; }
+        void operator=(uint16_t value) const { if (word) *word = value; }
+        void operator=(const Reference& other) const { *this = uint16_t(other); }
+    };
+    uint16_t* locate(uint64_t i) const {
+        if constexpr (!Indexed) return words + i;
+        const uint64_t slot = rank->slot(i);
+        return slot == UINT64_MAX ? nullptr : words + slot;
+    }
+    uint16_t operator[](uint64_t i) const {
+        if constexpr (!Indexed) return words[i];
+        const auto* word = locate(i);
+        return word ? *word : 0xFFFFu;
+    }
+    decltype(auto) operator[](uint64_t i) {
+        if constexpr (Indexed) return Reference{locate(i)};
+        else return (words[i]);
+    }
+    void mark(uint64_t i, uint16_t flags) const {
+        if constexpr (!Indexed) atomic_u16_or_relaxed(words + i, flags);
+        else if (auto* word = locate(i)) atomic_u16_or_relaxed(word, flags);
+    }
+};
+
 template<class Index, bool SingleStream>
 class CompactBuckets {
     static constexpr int kStreams = SingleStream ? 1 : 2;
@@ -342,17 +426,28 @@ class CompactBuckets {
     LargeBuf<uint16_t> code_[kStreams];
     LargeBuf<uint8_t> deg_[kStreams];
     std::atomic<bool> overflow_{false};
+    const PositionRank* codeRank_ = nullptr;
+    const PositionRank* lossRank_ = nullptr;
+
+    uint64_t code_slot(int side, uint64_t index) const {
+        return codeRank_ ? codeRank_[side].slot(index) : index;
+    }
+    uint64_t loss_slot(int side, uint64_t index) const {
+        return lossRank_ ? lossRank_[side].slot(index) : index;
+    }
 
 public:
-    CompactBuckets(uint64_t n, int t, bool premarkDtcDense, bool embedDegInCode = false)
+    CompactBuckets(uint64_t n, int t, bool premarkDtcDense, bool embedDegInCode = false,
+                   const PositionRank* codeRank = nullptr, const PositionRank* lossRank = nullptr)
         : count_(n), threads_(std::max(1, t)),
           denseThreshold_(std::max<size_t>(
               4096, (size_t)(n / (uint64_t(std::max(1, t)) * (sizeof(Index) == 8 ? 256ull : 32ull))))),
           embedDeg_(embedDegInCode),
-          work_(std::max(1, t)) {
+          work_(std::max(1, t)), codeRank_(codeRank), lossRank_(lossRank) {
         for (int s = 0; s < kStreams; ++s) {
-            code_[s].allocate((size_t)n, false);
-            if (!embedDeg_) deg_[s].allocate((size_t)n, false);
+            if (!code_[s].allocate(size_t(codeRank_ ? codeRank_[s].size() : n), false) ||
+                (!embedDeg_ && !deg_[s].allocate(size_t(lossRank_ ? lossRank_[s].size() : n), false)))
+                overflow_.store(true, std::memory_order_relaxed);
             for (uint32_t d = 0; d <= kDistance; ++d)
                 dense_[s][d].store(false, std::memory_order_relaxed);
             if (premarkDtcDense && n >= 65536) {
@@ -412,13 +507,18 @@ public:
         });
     }
 
+    bool allocated() const { return !overflow_.load(std::memory_order_relaxed); }
+
     inline void seed(int worker, int side, Index i, uint16_t c, uint8_t dg) {
+        const uint64_t slot = code_slot(side, i);
+        if (slot == UINT64_MAX) return;
         if (embedDeg_) {
             if (c == kPending) c = (uint16_t)(kPending | dg);
-            atomic_u16_store_relaxed(&code_[side][i], c);
+            atomic_u16_store_relaxed(&code_[side][slot], c);
         } else {
-            atomic_u16_store_relaxed(&code_[side][i], c);
-            atomic_u8_store_relaxed(&deg_[side][i], dg);
+            atomic_u16_store_relaxed(&code_[side][slot], c);
+            const uint64_t degree = loss_slot(side, i);
+            if (degree != UINT64_MAX) atomic_u8_store_relaxed(&deg_[side][degree], dg);
         }
         if (c < kPending) {
             const uint32_t d = c & kDistance;
@@ -443,24 +543,43 @@ public:
         std::vector<Task> tasks;
         constexpr size_t batch = 512;
 
-        auto process_node = [&](int tid, int s, Index i, uint32_t d) {
-            const uint16_t c = atomic_u16_load_relaxed(&code_[s][i]);
-            if (c >= kPending || (c & kDistance) != d) return; // superseded capture win
-            const bool win = (c & kWin) != 0;
-            const uint16_t newWin = (uint16_t)(kWin | (d + 1));
-            const int pred = SingleStream ? 0 : (s ^ 1);
-
+        struct Node {
             Index preds[256];
-            int np = 0;
+            uint64_t codeSlots[256];
+            uint64_t degreeSlots[256];
+            int size = 0;
+            bool win = false;
+        };
+        auto prepare_node = [&](Node& node, int s, Index i, uint32_t d) {
+            node.size = 0;
+            const uint64_t slot = code_slot(s, i);
+            if (slot == UINT64_MAX) return;
+            const uint16_t c = atomic_u16_load_relaxed(&code_[s][slot]);
+            if (c >= kPending || (c & kDistance) != d) return;
+            node.win = (c & kWin) != 0;
+            const int pred = SingleStream ? 0 : (s ^ 1);
             auto collect = [&](Index pi) {
-                if (np < 256) {
-                    preds[np++] = pi;
-                    prefetch_w(&code_[pred][pi]);
-                    if (win && !embedDeg_) prefetch_w(&deg_[pred][pi]);
+                if (node.size < 256) {
+                    const uint64_t slot = code_slot(pred, pi);
+                    if (slot == UINT64_MAX) return;
+                    const uint64_t degree = node.win && !embedDeg_ ? loss_slot(pred, pi) : UINT64_MAX;
+                    if (node.win && !embedDeg_ && degree == UINT64_MAX) return;
+                    node.preds[node.size] = pi;
+                    if (codeRank_) node.codeSlots[node.size] = slot;
+                    if (lossRank_) node.degreeSlots[node.size] = degree;
+                    ++node.size;
+                    prefetch_w(&code_[pred][slot]);
+                    if (degree != UINT64_MAX) prefetch_w(&deg_[pred][degree]);
                 }
             };
             if (SingleStream) layout.predecessors_sym(i, collect);
             else layout.predecessors(i, pred, collect);
+        };
+        auto process_node = [&](int tid, int s, const Node& node, uint32_t d) {
+            if (!node.size) return;
+            const bool win = node.win;
+            const uint16_t newWin = (uint16_t)(kWin | (d + 1));
+            const int pred = SingleStream ? 0 : (s ^ 1);
 
             auto push_dest = [&](uint32_t nd, Index pi) {
                 if (dense_[pred][nd].load(std::memory_order_relaxed)) return;
@@ -474,48 +593,50 @@ public:
 
             uint16_t* pCode = code_[pred].data();
             uint8_t* pDeg = embedDeg_ ? nullptr : deg_[pred].data();
-            for (int k = 0; k < np; ++k) {
-                const Index pi = preds[k];
+            for (int k = 0; k < node.size; ++k) {
+                const Index pi = node.preds[k];
+                const uint64_t slot = codeRank_ ? node.codeSlots[k] : pi;
                 if (!win) {
-                    uint16_t state = atomic_u16_load_relaxed(&pCode[pi]);
+                    uint16_t state = atomic_u16_load_relaxed(&pCode[slot]);
                     for (;;) {
                         if (state == kInvalid) break;
                         if (state < kPending && (!(state & kWin) || (state & kDistance) <= d + 1))
                             break;
                         if (d == kDistance) { overflow_.store(true, std::memory_order_relaxed); break; }
-                        if (atomic_u16_cas_weak(&pCode[pi], state, newWin)) {
+                        if (atomic_u16_cas_weak(&pCode[slot], state, newWin)) {
                             push_dest(d + 1, pi);
                             break;
                         }
                     }
                 } else if (embedDeg_) {
-                    uint16_t state = atomic_u16_load_relaxed(&pCode[pi]);
+                    uint16_t state = atomic_u16_load_relaxed(&pCode[slot]);
                     for (;;) {
                         if (state <= kPending || state >= kInvalid) break;
                         const uint16_t rem = (uint16_t)(state - kPending);
                         if (rem == 1) {
                             if (d + 1 > kDistance) { overflow_.store(true, std::memory_order_relaxed); break; }
-                            if (atomic_u16_cas_weak(&pCode[pi], state, (uint16_t)(d + 1))) {
+                            if (atomic_u16_cas_weak(&pCode[slot], state, (uint16_t)(d + 1))) {
                                 push_dest(d + 1, pi);
                                 break;
                             }
                         } else {
-                            if (atomic_u16_cas_weak(&pCode[pi], state, (uint16_t)(state - 1))) break;
+                            if (atomic_u16_cas_weak(&pCode[slot], state, (uint16_t)(state - 1))) break;
                         }
                     }
                 } else {
-                    uint16_t state = atomic_u16_load_relaxed(&pCode[pi]);
+                    uint16_t state = atomic_u16_load_relaxed(&pCode[slot]);
                     if (state < kPending || state >= kInvalid) continue;
-                    const uint8_t curDeg = atomic_u8_load_relaxed(&pDeg[pi]);
+                    const uint64_t degree = lossRank_ ? node.degreeSlots[k] : pi;
+                    const uint8_t curDeg = atomic_u8_load_relaxed(&pDeg[degree]);
                     if (curDeg == 0 || curDeg == 0xFFu) continue;
-                    const uint8_t prev = atomic_u8_fetch_sub_acq_rel(&pDeg[pi], 1);
+                    const uint8_t prev = atomic_u8_fetch_sub_acq_rel(&pDeg[degree], 1);
                     if (prev != 1) continue;
-                    state = atomic_u16_load_acquire(&pCode[pi]);
+                    state = atomic_u16_load_acquire(&pCode[slot]);
                     for (;;) {
                         if (state < kPending || state >= kInvalid) break;
                         const uint32_t newLoss = std::max(d, uint32_t(state & kDistance)) + 1;
                         if (newLoss > kDistance) { overflow_.store(true, std::memory_order_relaxed); break; }
-                        if (atomic_u16_cas_weak(&pCode[pi], state, (uint16_t)newLoss)) {
+                        if (atomic_u16_cas_weak(&pCode[slot], state, (uint16_t)newLoss)) {
                             push_dest(newLoss, pi);
                             break;
                         }
@@ -534,11 +655,18 @@ public:
                     const uint16_t* cArr = code_[s].data();
                     for (uint64_t start; (start = next.fetch_add(chunk, std::memory_order_relaxed)) < count_;) {
                         const uint64_t stop = std::min(count_, start + chunk);
+                        Node nodes[2];
+                        int current = 0;
                         for (uint64_t i = start; i < stop; ++i) {
-                            const uint16_t c = atomic_u16_load_relaxed(&cArr[i]);
-                            if (c < kPending && (c & kDistance) == d)
-                                process_node(tid, s, (Index)i, d);
+                            const uint64_t slot = code_slot(s, i);
+                            if (slot == UINT64_MAX) continue;
+                            const uint16_t c = atomic_u16_load_relaxed(&cArr[slot]);
+                            if (c >= kPending || (c & kDistance) != d) continue;
+                            prepare_node(nodes[current ^ 1], s, (Index)i, d);
+                            process_node(tid, s, nodes[current], d);
+                            current ^= 1;
                         }
+                        process_node(tid, s, nodes[current], d);
                     }
                 });
             }
@@ -558,8 +686,14 @@ public:
                 parallel_workers(workers, [&](int tid) {
                     for (size_t t; (t = next.fetch_add(1, std::memory_order_relaxed)) < tasks.size();) {
                         const auto& tk = tasks[t];
-                        for (size_t k = 0; k < tk.size; ++k)
-                            process_node(tid, tk.side, tk.data[k], d);
+                        Node nodes[2];
+                        int current = 0;
+                        for (size_t k = 0; k < tk.size; ++k) {
+                            prepare_node(nodes[current ^ 1], tk.side, tk.data[k], d);
+                            process_node(tid, tk.side, nodes[current], d);
+                            current ^= 1;
+                        }
+                        process_node(tid, tk.side, nodes[current], d);
                     }
                 });
                 for (auto& w : work_)
@@ -605,7 +739,7 @@ public:
         } else {
             for (int s = 0; s < kStreams; ++s) {
                 uint16_t* arr = code_[s].data();
-                fast_parallel_for(0, count_, 4096, threads_, [&](uint64_t lo, uint64_t hi) {
+                fast_parallel_for(0, code_[s].size(), 4096, threads_, [&](uint64_t lo, uint64_t hi) {
                     if (keepInvalidSentinel) {
                         for (uint64_t i = lo; i < hi; ++i) {
                             const uint16_t c = arr[i];
@@ -1693,11 +1827,11 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
 // Native 18.2 DTM seeding from 2-bit WDL (frees DTC before DTM starts!)
 // Supports both 2-stream & SingleStream, with parallelized Stage 2/3/4/5.
 // ---------------------------------------------------------------------------
-template<class Index, bool SingleStream, class ValidFn, class WdlFn, class Capture>
+template<class Index, bool SingleStream, class Plane, class ValidFn, class WdlFn, class Capture>
 bool seed_repetition_dtm_generic(const RetroLayout& layout,
                                  ValidFn&& is_valid,
                                  WdlFn&& wdl_class,
-                                 LargeBuf<uint16_t> (&dtm)[2],
+                                 Plane (&dtm)[2],
                                  bool thinkDoubleChase, Capture&& capture, int threads,
                                  uint64_t remDegBudgetBytes = UINT64_MAX) {
     constexpr int kStreams = SingleStream ? 1 : 2;
@@ -1867,8 +2001,8 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
             constexpr uint64_t batch = 4096;
             const uint8_t* unSide = unsettled[side].data();
             const uint8_t* unOpp = unsettled[opp].data();
-            uint16_t* dtmSide = dtm[side].data();
-            uint16_t* dtmOpp = dtm[opp].data();
+            auto& dtmSide = dtm[side];
+            auto& dtmOpp = dtm[opp];
             auto eval_stage2 = [&](uint64_t i, uint8_t cls, const RetroLayout::Position& p) {
                 const Board& b = p.board;
                 if (!layout.in_check(p, p.occupied, side, b.kingPos[side])) {
@@ -1898,12 +2032,12 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                         const int nc = get_child_dual(i, p, moves[k], ch);
                         for (int q = 0; q < nc; ++q) {
                             if (bm_get(unOpp, ch[q]) && wdl_class(opp, ch[q]) == oppCls) {
-                                atomic_u16_or_relaxed(&dtmOpp[ch[q]], kDtmChasing);
+                                dtmOpp.mark(ch[q], kDtmChasing);
                                 markedSelf = true;
                             }
                         }
                     }
-                    if (markedSelf) atomic_u16_or_relaxed(&dtmSide[i], kDtmEscaping);
+                    if (markedSelf) dtmSide.mark(i, kDtmEscaping);
                 } else if (cls == 2) {
                     bool markedSelf = false;
                     layout.for_each_legal_move(
@@ -1914,12 +2048,12 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                             const int nc = get_child_dual_slot(i, p, grp, slot, to, ch);
                             for (int q = 0; q < nc; ++q) {
                                 if (bm_get(unOpp, ch[q]) && wdl_class(opp, ch[q]) == 1u) {
-                                    atomic_u16_or_relaxed(&dtmOpp[ch[q]], kDtmChecking);
+                                    dtmOpp.mark(ch[q], kDtmChecking);
                                     markedSelf = true;
                                 }
                             }
                         });
-                    if (markedSelf) atomic_u16_or_relaxed(&dtmSide[i], kDtmEvadingCheck);
+                    if (markedSelf) dtmSide.mark(i, kDtmEvadingCheck);
                 }
             };
             for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
@@ -2044,7 +2178,7 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                     if (realCount == 0) nw &= ~kDtmChasing;
                     else if (inCheck) {
                         bool supported = false;
-                        const uint16_t* dtmDest = dtm[SingleStream ? 0 : s].data();
+                        const auto& dtmDest = dtm[SingleStream ? 0 : s];
                         for (int j = 0; j < realCount && !supported; ++j) {
                             RetroLayout::Position p1;
                             uint64_t idx1 = 0;
@@ -2088,7 +2222,7 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                     if (!supported) nw &= ~kDtmEvadingCheck;
                 } else {
                     bool supported = false;
-                    const uint16_t* dtmDest = dtm[SingleStream ? 0 : s].data();
+                    const auto& dtmDest = dtm[SingleStream ? 0 : s];
                     layout.for_each_pseudo_pos(p, s, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t) {
                         if (supported || cap) return;
                         const uint64_t c = get_child_slot(i, p, grp, slot, to);
@@ -2139,7 +2273,7 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                 std::memset(bmWin.data(), 0, bmBytes);
                 std::atomic<bool> anyChanged{false};
                 std::atomic<uint64_t> survivingCount{0};
-                const uint16_t* arr = dtm[s].data();
+                const auto& arr = dtm[s];
                 uint8_t* clr0 = bmLoss.data();
                 uint8_t* clr1 = bmWin.data();
 
@@ -2164,13 +2298,15 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
 
                 const uint64_t surv = survivingCount.load(std::memory_order_relaxed);
                 if (anyChanged.load(std::memory_order_relaxed)) {
-                    uint16_t* dst = dtm[s].data();
+                    auto& dst = dtm[s];
                     fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
                         for (uint64_t i = lo; i < hi; ++i) {
                             uint16_t clr = 0;
                             if (bm_get(clr0, i)) clr |= bit0;
                             if (bm_get(clr1, i)) clr |= bit1;
-                            if (clr) dst[i] &= (uint16_t)~clr;
+                            if (clr) {
+                                if (auto* word = dst.locate(i)) *word &= uint16_t(~clr);
+                            }
                         }
                     });
                 }
@@ -2295,7 +2431,7 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                     auto& ll = locLoss[tid];
                     auto& lw = locWin[tid];
                     constexpr uint64_t batch = 4096;
-                    const uint16_t* arr = dtm[loser].data();
+                    const auto& arr = dtm[loser];
                     const uint8_t* unL = unsettled[loser].data();
                     for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
                         const uint64_t stop = std::min(count, start + batch);
@@ -2437,7 +2573,9 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
     LargeBuf<std::atomic<uint8_t>> seenBm;
     seenBm.allocate(bmBytes, true);
     LargeBuf<std::atomic<uint8_t>> remDeg;
-    const bool useRemDeg = (remDegBudgetBytes >= count) && remDeg.allocate((size_t)count, true);
+    const bool preferRanked = std::getenv("XQ_RANKED_DTM") != nullptr;
+    const bool denseRemDeg = !preferRanked && remDegBudgetBytes >= count && remDeg.allocate(size_t(count), true);
+    int degreeMode = denseRemDeg ? 1 : 0;
     LargeBuf<uint8_t>& settledWin = bmLoss;
     const uint64_t stage5BucketCap = std::min<uint64_t>(
         std::max<uint64_t>(4096, count / 64ull),
@@ -2448,14 +2586,31 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
     for (int winner = 0; winner < kStreams; ++winner) {
         const int loser = SingleStream ? 0 : (winner ^ 1);
         std::memset(settledWin.data(), 0, bmBytes);
+        PositionRank degreeRank;
+        bool rankedRemDeg = false;
+        const uint64_t rankBytes = ((count + 447) / 448) * 64;
+        if (!denseRemDeg && remDegBudgetBytes > rankBytes) {
+            if (degreeRank.build(count, threads, [&](uint64_t i) {
+                    return bm_get(unsettled[loser].data(), i) && wdl_class(loser, i) == 1 &&
+                           (dtm[loser][i] & 0x0801u) != 0x0800u;
+                }) && degreeRank.size() && degreeRank.size() <= remDegBudgetBytes - rankBytes) {
+                rankedRemDeg = remDeg.allocate(size_t(degreeRank.size()), true, threads);
+            }
+            if (!rankedRemDeg) degreeRank.reset();
+            else degreeMode = 2;
+        }
+        const bool useRemDeg = denseRemDeg || rankedRemDeg;
+        auto degree_ptr = [&](uint64_t index) -> std::atomic<uint8_t>* {
+            const uint64_t slot = rankedRemDeg ? degreeRank.slot(index) : index;
+            return slot == UINT64_MAX ? nullptr : remDeg.data() + slot;
+        };
         if (useRemDeg) {
-            if (winner > 0) parallel_zero_bytes(remDeg.data(), (size_t)count, threads);
+            if (denseRemDeg && winner > 0) remDeg.zero_all(threads);
             // Odometer pass: initialize remaining non-paired legal quiet degree for every
             // unsettled losing position (1..254 = exact O(1) countdown, 255 = slow-path sentinel).
-            const uint16_t* dl = dtm[loser].data();
-            const uint16_t* dw = dtm[winner].data();
+            const auto& dl = dtm[loser];
+            const auto& dw = dtm[winner];
             const uint8_t* ul = unsettled[loser].data();
-            std::atomic<uint8_t>* degArr = remDeg.data();
             auto init_deg_one = [&](uint64_t idx, const RetroLayout::Position& p) {
                 const uint16_t w = dl[idx];
                 const bool wCheck = (w & kDtmChecking) != 0;
@@ -2471,7 +2626,7 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                         return;
                     ++deg;
                 });
-                degArr[idx].store((deg == 0 || deg >= 255u) ? uint8_t(255) : (uint8_t)deg,
+                degree_ptr(idx)->store((deg == 0 || deg >= 255u) ? uint8_t(255) : (uint8_t)deg,
                                   std::memory_order_relaxed);
             };
             fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
@@ -2538,8 +2693,8 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
             parallel_workers(threads, [&](int tid) {
                 auto& C = pcs[tid];
                 constexpr uint64_t batch = 8192;
-                const uint16_t* dw = dtm[winner].data();
-                const uint16_t* dl = dtm[loser].data();
+                const auto& dw = dtm[winner];
+                const auto& dl = dtm[loser];
                 const uint8_t* uw = unsettled[winner].data();
                 const uint8_t* ul = unsettled[loser].data();
                 for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
@@ -2583,8 +2738,8 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                     auto& wb = lbs[tid].winB;
                     auto& lb = lbs[tid].lossB;
                     constexpr uint64_t batch = 8192;
-                    const uint16_t* dw = dtm[winner].data();
-                    const uint16_t* dl = dtm[loser].data();
+                    const auto& dw = dtm[winner];
+                    const auto& dl = dtm[loser];
                     const uint8_t* uw = unsettled[winner].data();
                     const uint8_t* ul = unsettled[loser].data();
                     for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
@@ -2673,7 +2828,7 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                         std::atomic<uint64_t> next{0};
                         parallel_workers(threads, [&](int tid) {
                             constexpr uint64_t batch = 4096;
-                            const uint16_t* dl = dtm[loser].data();
+                            const auto& dl = dtm[loser];
                             const uint8_t* ul = unsettled[loser].data();
                             for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
                                 const uint64_t stop = std::min(count, start + batch);
@@ -2716,7 +2871,7 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                         std::vector<Index>().swap(winBucket[st]);
                         std::atomic<bool> settledAtom{false};
                         std::atomic<uint8_t>* sb = seenBm.data();
-                        uint16_t* dw = dtm[winner].data();
+                        auto& dw = dtm[winner];
                         uint8_t* uw = unsettled[winner].data();
                         uint8_t* sw = settledWin.data();
                         fast_parallel_for(0, bmBytes, 512, threads, [&](uint64_t bLo, uint64_t bHi) {
@@ -2748,7 +2903,7 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                 if (isDense || !src.empty()) {
                     if (isDense) {
                         std::vector<Index>().swap(src);
-                        uint16_t* dw = dtm[winner].data();
+                        auto& dw = dtm[winner];
                         uint8_t* sw = settledWin.data();
                         uint8_t* uw = unsettled[winner].data();
                         fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
@@ -2782,10 +2937,11 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                         if (useRemDeg) {
                             const bool cEvade = (w & kDtmEvadingCheck) != 0;
                             const bool cEscape = (w & kDtmEscaping) != 0;
-                            const uint16_t* dl = dtm[loser].data();
-                            std::atomic<uint8_t>* degArr = remDeg.data();
+                            const auto& dl = dtm[loser];
                             auto emit = [&](Index pred) {
-                                const uint8_t curD = degArr[pred].load(std::memory_order_relaxed);
+                                auto* degree = degree_ptr(pred);
+                                if (!degree) return;
+                                const uint8_t curD = degree->load(std::memory_order_relaxed);
                                 if (curD == 0) return;
                                 if (curD == 255) {
                                     if (bm_get(unsettled[loser].data(), pred) &&
@@ -2808,7 +2964,7 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                                         return;
                                     }
                                 }
-                                if (degArr[pred].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                                if (degree->fetch_sub(1, std::memory_order_acq_rel) == 1) {
                                     if (!candOverflow.load(std::memory_order_relaxed)) {
                                         auto& out = localDirect[tid];
                                         out.push_back(pred);
@@ -2847,7 +3003,7 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                         std::atomic<uint64_t> next{0};
                         parallel_workers(threads, [&](int tid) {
                             constexpr uint64_t batch = 4096;
-                            const uint16_t* dw = dtm[winner].data();
+                            const auto& dw = dtm[winner];
                             const uint8_t* uw = unsettled[winner].data();
                             for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
                                 const uint64_t stop = std::min(count, start + batch);
@@ -2942,7 +3098,9 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                                         finalSt = w & 0x07FFu;
                                     dtm[loser][p] = (w & 0xF000u) | (uint16_t)finalSt;
                                     bm_clear(unsettled[loser].data(), p);
-                                    if (useRemDeg) remDeg[p].store(0, std::memory_order_relaxed);
+                                    if (useRemDeg) {
+                                        if (auto* degree = degree_ptr(p)) degree->store(0, std::memory_order_relaxed);
+                                    }
                                     push_loss_bucket(finalSt, p);
                                     if (finalSt > curPhase) curPhase = finalSt;
                                 }
@@ -2959,9 +3117,8 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                         std::atomic<uint8_t> newDenseFlags[kDistance + 1];
                         for (uint32_t d = 0; d <= kDistance; ++d) newDenseFlags[d].store(0, std::memory_order_relaxed);
                         std::atomic<uint8_t>* sb = seenBm.data();
-                        uint16_t* dl = dtm[loser].data();
+                        auto& dl = dtm[loser];
                         uint8_t* ul = unsettled[loser].data();
-                        std::atomic<uint8_t>* degArr = useRemDeg ? remDeg.data() : nullptr;
                         fast_parallel_for(0, bmBytes, 512, threads, [&](uint64_t bLo, uint64_t bHi) {
                             bool locSet = false;
                             uint32_t locMax = curPhase;
@@ -2976,12 +3133,13 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                                     const uint64_t p = base + bit;
                                     if (p >= count) break;
                                     if (useRemDeg) {
-                                        const uint8_t dRem = degArr[p].load(std::memory_order_relaxed);
+                                        auto* degree = degree_ptr(p);
+                                        const uint8_t dRem = degree ? degree->load(std::memory_order_relaxed) : 0;
                                         if (dRem == 0) {
                                             if (!bm_get(ul, p)) continue;
                                         } else if (dRem == 255) {
                                             if (!check_all_proved((Index)p)) continue;
-                                            degArr[p].store(0, std::memory_order_relaxed);
+                                            degree->store(0, std::memory_order_relaxed);
                                         } else {
                                             continue;
                                         }
@@ -3020,6 +3178,7 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
             }
             if (!anySettled && st > curPhase) break;
         }
+        if (rankedRemDeg) remDeg.reset();
     }
     remDeg.reset();
     bmLoss.reset();
@@ -3032,7 +3191,7 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
         };
         std::fprintf(stderr, "[prof] dtm-seed-split s1=%.1f s2=%.1f s3=%.1f s4=%.1f s5=%.1f ms (remDeg=%d)\n",
                      ms(tS1Start, tS2Start), ms(tS2Start, tS3Start), ms(tS3Start, tS4Start),
-                     ms(tS4Start, tS5Start), ms(tS5Start, tS5End), useRemDeg ? 1 : 0);
+                     ms(tS4Start, tS5Start), ms(tS5Start, tS5End), degreeMode);
     }
 
     // Mode 10: install WDL bit (0x800) from parity of provisional distance
@@ -3066,28 +3225,14 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
     return !mismatch.load();
 }
 
-template<class Index, bool SingleStream, class Capture>
-bool seed_repetition_dtm_impl(const RetroLayout& layout,
-                              const LargeBuf<uint8_t> (&valid)[2],
-                              const LargeBuf<uint8_t> (&wdl)[2],
-                              LargeBuf<uint16_t> (&dtm)[2],
-                              bool thinkDoubleChase, Capture&& capture, int threads,
-                              uint64_t remDegBudgetBytes = UINT64_MAX) {
-    return seed_repetition_dtm_generic<Index, SingleStream>(
-        layout,
-        [&](int s, uint64_t i) { return bm_get(valid[s].data(), i); },
-        [&](int s, uint64_t i) { return wdl_get2(wdl[s].data(), i); },
-        dtm, thinkDoubleChase, std::forward<Capture>(capture), threads, remDegBudgetBytes);
-}
-
 // ---------------------------------------------------------------------------
 // uint64-capable, parallelized refine_repetition_dtm
 // ---------------------------------------------------------------------------
-template<class Index, bool SingleStream>
+template<class Index, bool SingleStream, class Plane>
 bool refine_repetition_dtm_impl(const RetroLayout& layout,
-                                uint16_t* dtmPlanes[2],
+                                Plane (&dtmPlanes)[2],
                                 bool thinkDoubleChase,
-                                const std::function<uint16_t(uint8_t, int, const Board&)>& capture,
+                                const std::function<uint16_t(uint8_t, int, const RetroLayout::Position&, int, int)>& capture,
                                 int threads) {
     constexpr int kStreams = SingleStream ? 1 : 2;
     const uint64_t count = layout.count;
@@ -3110,8 +3255,8 @@ bool refine_repetition_dtm_impl(const RetroLayout& layout,
         const unsigned distance = unsigned(parent & kDtmPly);
         if (!relevant(parent, win) || (distance != layer && !(win && distance == layer + 1))) return false;
         RetroLayout::Position p;
-        layout.decode<false>(index, p);
-        auto& b = p.board;
+        layout.decode<true>(index, p);
+        const auto& b = p.board;
         uint32_t moves[256];
         DtmReply replies[256];
         unsigned rcount = 0, bestQuiet = kDtmPly + 1;
@@ -3134,18 +3279,19 @@ bool refine_repetition_dtm_impl(const RetroLayout& layout,
             if (bestQuiet + 1 <= distance) return false;
             unsigned cap = 0;
             for (int j = 0; j < n; ++j) {
-                const auto victim = b.sq[move_to(moves[j])];
+                const int from = move_from(moves[j]), to = move_to(moves[j]);
+                const uint8_t victim = b.sq[to];
                 if (!victim) continue;
-                b.make(moves[j]);
-                if (!b.in_check(side)) {
-                    const uint16_t code = capture(victim, side ^ 1, b);
-                    if (relevant(code, false)) {
-                        const unsigned d = unsigned(code & kDtmPly);
-                        const unsigned edge = d + (d & 1u);
-                        cap = cap ? std::min(cap, edge) : edge;
-                    }
+                Squares occupied = p.occupied;
+                occupied.toggle(from);
+                const int king = piece_type(b.sq[from]) == QK ? to : b.kingPos[side];
+                if (layout.in_check(p, occupied, side, king, to)) continue;
+                const uint16_t code = capture(victim, side ^ 1, p, from, to);
+                if (relevant(code, false)) {
+                    const unsigned d = unsigned(code & kDtmPly);
+                    const unsigned edge = d + (d & 1u);
+                    cap = cap ? std::min(cap, edge) : edge;
                 }
-                b.unmake(moves[j], victim);
             }
             if (cap && cap <= distance) return false;
             candidate = dtm_win_candidate(b, side, parent, replies, rcount, thinkDoubleChase, cap != 0, lookup);
@@ -3226,7 +3372,7 @@ bool refine_repetition_dtm_impl(const RetroLayout& layout,
             parallel_workers(threads, [&](int tid) {
                 auto& L = locs[tid];
                 constexpr uint64_t batch = 8192;
-                const uint16_t* arr = dtmPlanes[loser];
+                const auto& arr = dtmPlanes[loser];
                 for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
                     const uint64_t stop = std::min(count, start + batch);
                     for (uint64_t i = start; i < stop; ++i) {
@@ -3312,7 +3458,7 @@ bool refine_repetition_dtm_impl(const RetroLayout& layout,
                 struct Up { Index idx; uint16_t word; };
                 std::vector<std::vector<Up>> ups(threads);
                 std::atomic<uint64_t> next{0};
-                const uint16_t* arr = dtmPlanes[loser];
+                const auto& arr = dtmPlanes[loser];
                 parallel_workers(threads, [&](int tid) {
                     auto& u = ups[tid];
                     constexpr uint64_t batch = 4096;
@@ -3355,7 +3501,7 @@ bool refine_repetition_dtm_impl(const RetroLayout& layout,
                     };
                     std::vector<LocFill> fills(threads);
                     std::atomic<uint64_t> next{0};
-                    const uint16_t* arr = dtmPlanes[loser];
+                    const auto& arr = dtmPlanes[loser];
                     parallel_workers(threads, [&](int tid) {
                         auto& fb = fills[tid].b;
                         constexpr uint64_t batch = 8192;
@@ -3481,8 +3627,9 @@ void compute_dtc_stats_and_wdl(const RetroLayout& layout,
     st.sideFlag[0] = st.sideFlag[1] = dtcLoop;
 }
 
+template<class ReadWord>
 void compute_dtc_stats_from_sentinel(const RetroLayout& layout,
-                                     const LargeBuf<uint16_t> (&dtc)[2],
+                                     ReadWord&& readWord,
                                      int threads, StatBlock& st) {
     const uint64_t count = layout.count;
     const bool sym = layout.symmetric;
@@ -3497,7 +3644,7 @@ void compute_dtc_stats_from_sentinel(const RetroLayout& layout,
         const uint64_t nChunks = (count + 4095) / 4096;
         std::atomic<uint64_t> next{0};
         const bool deriveFromFlip = sym && s == 1;
-        const uint16_t* dArr = dtc[deriveFromFlip ? 0 : s].data();
+        const int srcStream = deriveFromFlip ? 0 : s;
         parallel_workers(threads, [&](int tid) {
             auto& P = parts[tid];
             for (uint64_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < nChunks;) {
@@ -3505,7 +3652,7 @@ void compute_dtc_stats_from_sentinel(const RetroLayout& layout,
                 const uint64_t hi = std::min(count, lo + 4096);
                 for (uint64_t i = lo; i < hi; ++i) {
                     const uint64_t srcIdx = deriveFromFlip ? layout.flip_index(i) : i;
-                    const uint16_t raw = dArr[srcIdx];
+                    const uint16_t raw = readWord(srcStream, srcIdx);
                     if (raw == 0xFFFFu) {
                         ++P.inv;
                     } else if (raw == 0u) {
@@ -3622,7 +3769,7 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
 
     RetroLayout layout(cfg, sym);
     CaptureTarget capTargets[16];
-    build_capture_targets(sig, deps, threads, capTargets);
+    build_capture_targets(sig, deps, threads, capTargets, /*wdlOnly=*/!needDtm);
 
     auto fast_capture = [&](uint8_t piece, int childStream,
                             const RetroLayout::Position& pos, int from, int to) -> uint16_t {
@@ -3630,12 +3777,6 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         if (ct.isKing) return 1;
         if (!ct.dep) return 0xFFFFu;
         return deps.probe_capture(*ct.dep, childStream, ct.flipped, layout, pos, from, to);
-    };
-    auto board_capture = [&](uint8_t piece, int childStream, const Board& childBoard) -> uint16_t {
-        const auto& ct = capTargets[piece];
-        if (ct.isKing) return 1;
-        if (!ct.dep) return 0xFFFFu;
-        return deps.probe_board(*ct.dep, childStream, ct.flipped, childBoard);
     };
 
     const size_t bmBytes = (size_t)((count + 7) / 8);
@@ -3646,7 +3787,33 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         }
     }
 
-    const bool useBatchCap = has_disk_capture_target(capTargets);
+    constexpr uint64_t kSeedMacro = 65536;
+    const bool diskCapture = has_disk_capture_target(capTargets);
+    const char* capturePrefetch = std::getenv("XQ_CAPTURE_PREFETCH");
+    const bool prefetchCaptures = count >= (1ull << 20) && capturePrefetch &&
+        std::strcmp(capturePrefetch, "1") == 0 &&
+        std::any_of(capTargets, capTargets + 16, [](const CaptureTarget& target) {
+            return target.dep && target.dep->inRam && target.dep->ram_bytes() >= (4ull << 20);
+        });
+    const bool forceSeedCache = std::getenv("XQ_CAPTURE_SEED_CACHE") != nullptr;
+    const bool useBatchCap = diskCapture || (forceSeedCache && needDtm && !repRules);
+    const std::string seedCachePath = genCfg.tmpDir + "/cap_seed_" + name + ".tmp";
+    struct SeedCache {
+        const std::string& path;
+        FILE* file = nullptr;
+        void close() {
+            if (!file) return;
+            std::fclose(file);
+            file = nullptr;
+            std::remove(path.c_str());
+        }
+        ~SeedCache() { close(); }
+    } seedCache{seedCachePath};
+    if (needDtm && !repRules && useBatchCap && (forceSeedCache || count >= (1ull << 20)) &&
+        count <= get_dir_free_bytes(genCfg.tmpDir) / (4 * kStreams) &&
+        (!genCfg.tmpLimitMB || count / (1ull << 20) < genCfg.tmpLimitMB / (4 * kStreams))) {
+        seedCache.file = std::fopen(seedCachePath.c_str(), "w+b");
+    }
     // Dual-seeding keeps dtmInit (2*s*N) + quietInit (1*s*N) alongside DTC code_ (2*s*N)
     // = 5*s*N (+ ~0.5*s*N bucket headroom -> 5.5*s*N). Only enable when DTM is actually
     // needed AND the per-table solve budget (after DepStore reserve) comfortably covers it!
@@ -3654,7 +3821,13 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         ? ((count * uint64_t(kStreams) * 11ull + 1ull) / 2ull)
         : UINT64_MAX;
     const uint64_t effSolveBudget = solveBudgetBytes ? solveBudgetBytes : totalHashBytes;
-    bool dualSeed = needDtm && !repRules && !useBatchCap && (dualSeedNeed <= effSolveBudget);
+    const bool forceRankedDtm = std::getenv("XQ_RANKED_DTM") != nullptr;
+    bool dualSeed = needDtm && !repRules && !useBatchCap && !forceRankedDtm && (dualSeedNeed <= effSolveBudget);
+    bool rankedDtm = false;
+    bool rankedRepDtm = false;
+    LargeBuf<uint8_t> dtmWdl[2];
+    PositionRank dtmRank[2], lossRank[2];
+    auto dtm_class = [&](int s, uint64_t i) { return wdl_get2(dtmWdl[s].data(), i); };
 
     LargeBuf<uint16_t> dtmInit[2];
     LargeBuf<uint8_t> quietInit[2];
@@ -3683,11 +3856,14 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
             // Batched sorted capture probing for disk-backed LZ4 dependencies:
             // collects capture queries in 65536-position macro-batches, resolves
             // them in sorted block order via DepStore::probe_batch() (~100% cache hit!).
-            constexpr uint64_t kMacro = 65536;
+            constexpr uint64_t kMacro = kSeedMacro;
+            std::vector<uint8_t> seedRaw, seedCompressed;
             std::vector<BatchCaptureResolver::SlotSummary> slots(size_t(kMacro) * kStreams);
             std::vector<BatchCaptureResolver> resolvers(threads);
 
             for (uint64_t macroLo = 0; macroLo < count; macroLo += kMacro) {
+                const bool cacheSeeds = seedCache.file && !forDtm;
+                const bool probeDistances = forDtm || cacheSeeds;
                 const uint64_t macroHi = std::min(count, macroLo + kMacro);
                 const uint64_t macroLen = macroHi - macroLo;
                 std::atomic<uint64_t> next{0};
@@ -3703,7 +3879,8 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                             const uint32_t slotId = (uint32_t)(rel * kStreams + s);
                             auto& ss = slots[slotId];
                             ss = {};
-                            if (face || layout.in_check(p, p.occupied, s ^ 1, b.kingPos[s ^ 1])) {
+                            if ((rankedDtm && !(dtm_class(s, i) == 1 || dtm_class(s, i) == 2)) ||
+                                face || layout.in_check(p, p.occupied, s ^ 1, b.kingPos[s ^ 1])) {
                                 ss.invalid = 1;
                                 continue;
                             }
@@ -3721,9 +3898,9 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                                         const uint16_t code = deps.probe_capture(*ct.dep, s ^ 1, ct.flipped, layout, p, from, to);
                                         if (code == 0 || code == kBlocked) ss.blocked = 1;
                                         else if (code & kWin) {
-                                            if (forDtm) ss.longest = std::max(ss.longest, uint16_t(code & kDistance));
+                                            if (probeDistances) ss.longest = std::max(ss.longest, uint16_t(code & kDistance));
                                         } else {
-                                            const uint16_t d = forDtm ? (uint16_t)((code & kDistance) + 1) : 2u;
+                                            const uint16_t d = probeDistances ? (uint16_t)((code & kDistance) + 1) : 2u;
                                             if (!ss.shortest || d < ss.shortest) ss.shortest = d;
                                         }
                                     } else {
@@ -3818,7 +3995,29 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                                                              resolvers[t].queues[pc][st].begin(),
                                                              resolvers[t].queues[pc][st].end());
                 }
-                merged.resolve(capTargets, deps, forDtm, slots.data());
+                merged.resolve(capTargets, deps, probeDistances, slots.data());
+                if (cacheSeeds) {
+                    const size_t entries = size_t(macroLen * kStreams);
+                    seedRaw.resize(3 * entries);
+                    seedCompressed.resize(lz4_fast_compress_bound(seedRaw.size()));
+                    for (size_t i = 0; i < entries; ++i) {
+                        const auto& ss = slots[i];
+                        const RetroSeed rs{ss.quiet, ss.shortest, ss.longest, ss.blocked != 0};
+                        const bool overflowed = rs.shortest > kDistance || (!rs.quiet && rs.longest == kDistance);
+                        if (!ss.invalid && overflowed) overflow.store(true, std::memory_order_relaxed);
+                        const uint16_t word = ss.invalid ? uint16_t(kInvalid) : rs.code(true);
+                        seedRaw[3 * i] = uint8_t(word);
+                        seedRaw[3 * i + 1] = uint8_t(word >> 8);
+                        seedRaw[3 * i + 2] = ss.invalid ? 0xFFu : rs.deg();
+                    }
+                    const size_t encoded = lz4_fast_compress(seedRaw.data(), seedRaw.size(),
+                                                           seedCompressed.data(), seedCompressed.size());
+                    const bool useCompressed = encoded && encoded < seedRaw.size();
+                    const uint32_t len = uint32_t(useCompressed ? encoded : seedRaw.size());
+                    const auto* bytes = useCompressed ? seedCompressed.data() : seedRaw.data();
+                    if (std::fwrite(&len, sizeof(len), 1, seedCache.file) != 1 ||
+                        std::fwrite(bytes, 1, len, seedCache.file) != len) seedCache.close();
+                }
 
                 // Emit resolved seeds into CompactBuckets
                 std::atomic<uint64_t> nextEmit{0};
@@ -3849,6 +4048,40 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
 
         std::atomic<uint64_t> next{0};
         parallel_workers(threads, [&](int tid) {
+            struct PendingSeed { Index index; int side; RetroSeed seed; };
+            struct CaptureRead { const DepTable* dep; uint64_t index; int stream; size_t seed; };
+            std::vector<PendingSeed> pending;
+            std::vector<CaptureRead> reads;
+            auto update_capture = [&](RetroSeed& seed, uint16_t code) {
+                if (code == 0 || code == kBlocked) seed.blocked = true;
+                else if (code & kWin) seed.longest = std::max(seed.longest, uint16_t(code & kDistance));
+                else {
+                    const uint16_t distance = uint16_t((code & kDistance) + 1);
+                    if (!seed.shortest || distance < seed.shortest) seed.shortest = distance;
+                }
+            };
+            auto emit_seed = [&](PendingSeed& entry) {
+                const auto i = entry.index;
+                const int s = entry.side;
+                auto& seed = entry.seed;
+                if (!repRules && (seed.shortest > kDistance || (!seed.quiet && seed.longest == kDistance))) {
+                    overflow.store(true, std::memory_order_relaxed);
+                    seed.blocked = true;
+                    seed.shortest = 0;
+                }
+                buckets.seed(tid, s, i, seed.code(forDtm), seed.deg());
+                if (saveDtmInit) {
+                    dtmInit[s][i] = seed.code(true);
+                    quietInit[s][i] = seed.deg();
+                }
+            };
+            auto flush_seeds = [&] {
+                for (const auto& r : reads)
+                    update_capture(pending[r.seed].seed, r.dep->ram_entry(r.stream, r.index));
+                for (auto& entry : pending) emit_seed(entry);
+                reads.clear();
+                pending.clear();
+            };
             auto mark_invalid = [&](Index i) {
                 for (int s = 0; s < kStreams; ++s) {
                     buckets.seed(tid, s, i, (uint16_t)kInvalid, 0xFFu);
@@ -3861,23 +4094,35 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                     (g.routes[b.kingPos[0]][b.kingPos[1]].flags & RetroGeometry::File) &&
                     !p.occupied.intersects(g.routes[b.kingPos[0]][b.kingPos[1]].between);
                 for (int s = 0; s < kStreams; ++s) {
+                    if (rankedDtm && !(dtm_class(s, i) == 1 || dtm_class(s, i) == 2)) continue;
                     if (face || layout.in_check(p, p.occupied, s ^ 1, b.kingPos[s ^ 1])) {
                         buckets.seed(tid, s, i, (uint16_t)kInvalid, 0xFFu);
                         if (saveDtmInit) { dtmInit[s][i] = (uint16_t)kInvalid; quietInit[s][i] = 0xFFu; }
                         continue;
                     }
                     if (buildValid) bm_set(valid[s].data(), i);
-                    RetroSeed seed;
+                    PendingSeed entry{i, s, {}};
+                    auto& seed = entry.seed;
+                    const size_t seedIndex = pending.size();
+                    const bool prefetch = prefetchCaptures;
                     layout.for_each_legal_move(
                         p, s,
                         [&](uint8_t cap, int from, int to) {
-                            const uint16_t code = fast_capture(cap, s ^ 1, p, from, to);
-                            if (code == 0 || code == kBlocked) seed.blocked = true;
-                            else if (code & kWin) seed.longest = std::max(seed.longest, uint16_t(code & kDistance));
-                            else {
-                                const uint16_t d = (uint16_t)((code & kDistance) + 1);
-                                if (!seed.shortest || d < seed.shortest) seed.shortest = d;
+                            const auto& ct = capTargets[cap];
+                            if (!prefetch || !ct.dep || !ct.dep->inRam) {
+                                update_capture(seed, fast_capture(cap, s ^ 1, p, from, to));
+                                return;
                             }
+                            const int child = (s ^ 1) ^ int(ct.flipped);
+                            const bool flipped = ct.flipped ^ (ct.dep->symmetric && child == 1);
+                            const int stream = ct.dep->symmetric ? 0 : child;
+                            uint64_t index = 0;
+                            if (!layout.capture_child_index(p, from, to, ct.dep->cfg, flipped, index)) {
+                                update_capture(seed, 0xFFFFu);
+                                return;
+                            }
+                            ct.dep->prefetch_entry(stream, index);
+                            reads.push_back({ct.dep, index, stream, seedIndex});
                         },
                         [&](uint8_t grp, uint8_t slot, int, int to) {
                             const auto& gr = layout.group[grp];
@@ -3885,15 +4130,10 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                                 seed.blocked = true;
                             else ++seed.quiet;
                         });
-                    if (!repRules && (seed.shortest > kDistance || (!seed.quiet && seed.longest == kDistance))) {
-                        overflow.store(true, std::memory_order_relaxed);
-                        seed.blocked = true;
-                        seed.shortest = 0;
-                    }
-                    buckets.seed(tid, s, i, seed.code(forDtm), seed.deg());
-                    if (saveDtmInit) {
-                        dtmInit[s][i] = seed.code(true);
-                        quietInit[s][i] = seed.deg();
+                    if (!prefetch) emit_seed(entry);
+                    else {
+                        pending.push_back(entry);
+                        if (pending.size() >= 32 * kStreams) flush_seeds();
                     }
                 }
             };
@@ -3953,19 +4193,56 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                     }
                 }
             }
+            flush_seeds();
         });
         return !overflow.load(std::memory_order_relaxed);
     };
 
     // ---- Phase A1: DTC ----
     LargeBuf<uint16_t> dtc[2];
+    PositionRank dtcRank[2];
+    bool rankedDtc = !repRules && (forceRankedDtm ||
+        (!dualSeed && count >= (1ull << 20) && effSolveBudget / kStreams / 4 < count));
+    if (rankedDtc) {
+        const auto& geometry = retro_geo();
+        uint64_t bytes = 0;
+        for (int s = 0; s < kStreams && rankedDtc; ++s) {
+            rankedDtc = dtcRank[s].build(count, threads, [&](uint64_t i) {
+                RetroLayout::Position p;
+                if (!layout.decode<true>(i, p)) return false;
+                const int k0 = p.board.kingPos[0], k1 = p.board.kingPos[1];
+                const auto& ray = geometry.routes[k0][k1];
+                if ((ray.flags & RetroGeometry::File) && !p.occupied.intersects(ray.between)) return false;
+                return !layout.in_check(p, p.occupied, s ^ 1, p.board.kingPos[s ^ 1]);
+            });
+            bytes += dtcRank[s].bytes() + 2 * dtcRank[s].size();
+        }
+        rankedDtc = rankedDtc && (forceRankedDtm || bytes < 2ull * count * kStreams);
+        if (!rankedDtc) for (auto& rank : dtcRank) rank.reset();
+    }
+    auto dtc_word = [&](int s, uint64_t i) -> uint16_t {
+        if (!rankedDtc) return dtc[s][i];
+        const uint64_t slot = dtcRank[s].slot(i);
+        return slot == UINT64_MAX ? 0xFFFFu : dtc[s][slot];
+    };
     uint8_t dtcLoop = 0;
     bool dtcExpand127 = false;
     {
-        CompactBuckets<Index, SingleStream> dtcBuckets(count, threads, true, /*embedDegInCode=*/true);
+        CompactBuckets<Index, SingleStream> dtcBuckets(count, threads, true, /*embedDegInCode=*/true,
+                                                        rankedDtc ? dtcRank : nullptr);
+        if (!dtcBuckets.allocated()) { errOut = "OOM compact DTC"; return false; }
         if (!seed_pass(dtcBuckets, false, dualSeed, /*buildValid=*/repRules)) {
             errOut = "retrograde distance overflow (2047-ply table limit)";
             return false;
+        }
+        if (seedCache.file) {
+            if (std::fflush(seedCache.file) != 0 || std::fseek(seedCache.file, 0, SEEK_SET) != 0) {
+                seedCache.close();
+            } else {
+                // Captures are no longer queried for this table. Shared dependencies
+                // stay loaded for later parents.
+                deps.release_children(sig, /*exclusiveOnly=*/true);
+            }
         }
         prof_mark("retro:seed");
 
@@ -3974,7 +4251,7 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                 errOut = "retrograde distance overflow (2047-ply table limit)";
                 return false;
             }
-            prof_mark("retro:dtc");
+            prof_mark(rankedDtc ? "retro:dtc-rank" : "retro:dtc");
         } else {
             LargeBuf<uint8_t> unresolved[2];
             uint32_t maxDirectDtc = 0;
@@ -3996,7 +4273,7 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         compute_dtc_stats_and_wdl(layout, valid, dtc, wdl, repRules, dtcLoop, dtcExpand127, threads, dtcStat);
     } else {
         // Non-rep path: derive DTC stats directly from 0xFFFF sentinel (ZERO valid[] / wdl[] RAM!).
-        compute_dtc_stats_from_sentinel(layout, dtc, threads, dtcStat);
+        compute_dtc_stats_from_sentinel(layout, dtc_word, threads, dtcStat);
     }
     prof_mark("dtc:stats");
 
@@ -4044,7 +4321,6 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
             // Stream-pack 2-bit WDL (0b11 = don't-care on 0xFFFF / tail) directly from dtc[s]!
             lzwProd = [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
                 const uint64_t basePos = uint64_t(b) * kLzwBlock * 4ull;
-                const uint16_t* dArr = dtc[s].data();
                 for (size_t j = 0; j < len; ++j) {
                     const uint64_t p0 = basePos + uint64_t(j) * 4ull;
                     uint8_t byte = 0;
@@ -4052,7 +4328,7 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                         const uint64_t idx = p0 + lane;
                         uint8_t w = 3u;
                         if (idx < count) {
-                            const uint16_t v = dArr[idx];
+                            const uint16_t v = dtc_word(s, idx);
                             if (v == 0xFFFFu) w = 3u;
                             else if (v == 0u) w = 0u;
                             else w = (v & 1u) ? 1u : 2u;
@@ -4078,11 +4354,10 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                 const size_t wdlBytes = (size_t)((count + 3) / 4);
                 for (unsigned s = 0; s < streamCount; ++s) {
                     wdlOut[s].assign(wdlBytes, 0);
-                    const uint16_t* dArr = dtc[s].data();
                     uint8_t* wArr = wdlOut[s].data();
                     fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
                         for (uint64_t i = lo; i < hi; ++i) {
-                            const uint16_t v = dArr[i];
+                            const uint16_t v = dtc_word(s, i);
                             if (v && v != 0xFFFFu) {
                                 const uint8_t w = (v & 1u) ? 1u : 2u;
                                 wArr[i >> 2] |= (uint8_t)(w << ((i & 3) * 2));
@@ -4104,8 +4379,10 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         for (unsigned s = 0; s < streamCount; ++s) {
             dtcEmpty[s] = (dtcStat.longwinCount[s] == 0 && dtcStat.normalCount[s] == 0);
         }
+        uint64_t dtcBytes = 0;
+        for (int s = 0; s < kStreams; ++s) dtcBytes += dtc[s].size() * sizeof(uint16_t) + dtcRank[s].bytes();
         const uint64_t liveBytes = deps.ram_used_bytes()
-            + count * sizeof(uint16_t) * kStreams
+            + dtcBytes
             + (dualSeed ? count * 3ull * kStreams : 0ull)
             + (repRules ? (count + 3) / 4 * kStreams : 0ull)
             + (valid[0].empty() ? 0ull : bmBytes * kStreams);
@@ -4120,19 +4397,28 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         } else {
             dtcProd = [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
                 constexpr uint64_t kWordsPerBlk = kLzdtBlock / sizeof(uint16_t);
-                const uint16_t* src = dtc[s].data() + uint64_t(b) * kWordsPerBlk;
+                const uint64_t base = uint64_t(b) * kWordsPerBlk;
                 uint16_t* out = reinterpret_cast<uint16_t*>(dst);
                 const size_t nWords = len / sizeof(uint16_t);
                 for (size_t k = 0; k < nWords; ++k) {
-                    const uint16_t v = src[k];
+                    const uint16_t v = dtc_word(s, base + k);
                     out[k] = (v == 0xFFFFu) ? 0u : v;
                 }
+            };
+        }
+        ValidBitsProducer dtcValid = repRules ? make_valid_producer() : make_sentinel_valid_producer(dtc);
+        if (rankedDtc && genCfg.packInvalidDist) {
+            dtcValid = [&](unsigned s, uint32_t b, uint8_t* dst, size_t entries) {
+                const uint64_t base = uint64_t(b) * kLzdtBlock / sizeof(uint16_t);
+                std::memset(dst, 0, (entries + 7) / 8);
+                for (size_t i = 0; i < entries; ++i)
+                    if (dtcRank[s].slot(base + i) != UINT64_MAX) bm_set(dst, i);
             };
         }
         if (!write_lzdt_stream(
                 "cjk/" + name + ".lzdtc", 0xB19122DEu, count, streamCount, dtcEmpty,
                 dtcProd, auxKey, genCfg.threads, dtcExpand127 ? 1 : 0,
-                repRules ? make_valid_producer() : make_sentinel_valid_producer(dtc),
+                dtcValid,
                 genCfg.packInvalidDist ? &u16Strides : nullptr,
                 compBudget)) {
             errOut = "write .lzdtc failed";
@@ -4144,8 +4430,32 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         }
     }
     prof_mark("dtc:write");
+    // Retain the exact WDL when a second, memory-constrained seed pass is needed.
+    rankedDtm = needDtm && !repRules && !dualSeed && (forceRankedDtm || count >= (1ull << 20));
+    if (rankedDtm) {
+        const size_t bytes = size_t((count + 3) / 4);
+        for (int s = 0; s < kStreams && rankedDtm; ++s)
+            rankedDtm = dtmWdl[s].allocate(bytes, false);
+        if (rankedDtm) {
+            fast_parallel_for(0, bytes, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                for (int s = 0; s < kStreams; ++s) {
+                    for (uint64_t byte = lo; byte < hi; ++byte) {
+                        uint8_t out = 0;
+                        for (unsigned lane = 0; lane < 4; ++lane) {
+                            const uint64_t i = 4 * byte + lane;
+                            const uint16_t v = i < count ? dtc_word(s, i) : 0xFFFFu;
+                            const unsigned cls = v == 0xFFFFu ? 3 : (!v ? 0 : ((v & 1) ? 1 : 2));
+                            out |= uint8_t(cls << (2 * lane));
+                        }
+                        dtmWdl[s][byte] = out;
+                    }
+                }
+            });
+        }
+    }
+
     if (const char* dp = std::getenv("XQ_DUMP_DTC")) {
-        if (!repRules) {
+        if (!repRules && !rankedDtc) {
             fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
                 for (int s2 = 0; s2 < kStreams; ++s2)
                     for (uint64_t i = lo; i < hi; ++i)
@@ -4155,12 +4465,26 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         for (int s2 = 0; s2 < kStreams; ++s2) {
             const std::string p = std::string(dp) + name + ".d" + (char)('0' + s2);
             FILE* f = std::fopen(p.c_str(), "wb");
-            if (f) { std::fwrite(dtc[s2].data(), 2, (size_t)count, f); std::fclose(f); }
+            if (!f) continue;
+            if (!rankedDtc) std::fwrite(dtc[s2].data(), 2, size_t(count), f);
+            else {
+                std::vector<uint16_t> block(16384);
+                for (uint64_t base = 0; base < count; base += block.size()) {
+                    const size_t entries = size_t(std::min<uint64_t>(count - base, block.size()));
+                    for (size_t i = 0; i < entries; ++i) {
+                        const uint16_t v = dtc_word(s2, base + i);
+                        block[i] = v == 0xFFFFu ? 0u : v;
+                    }
+                    std::fwrite(block.data(), sizeof(uint16_t), entries, f);
+                }
+            }
+            std::fclose(f);
         }
     }
     // FREE DTC BEFORE DTM STARTS!
     dtc[0].reset();
     dtc[1].reset();
+    for (auto& rank : dtcRank) rank.reset();
 
     if (!needDtm) {
         wdl[0].reset(); wdl[1].reset();
@@ -4182,8 +4506,57 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                 return false;
             }
         } else {
-            CompactBuckets<Index, SingleStream> dtmBuckets(count, threads, false);
-            if (!seed_pass(dtmBuckets, true, false, false)) {
+            if (rankedDtm) {
+                uint64_t bytes = 0;
+                for (int s = 0; s < kStreams && rankedDtm; ++s) {
+                    rankedDtm = dtmRank[s].build(count, threads, [&](uint64_t i) {
+                        const auto cls = dtm_class(s, i); return cls == 1 || cls == 2;
+                    }) && lossRank[s].build(count, threads, [&](uint64_t i) { return dtm_class(s, i) == 1; });
+                    bytes += dtmWdl[s].size() + dtmRank[s].bytes() + lossRank[s].bytes()
+                           + 2 * dtmRank[s].size() + lossRank[s].size();
+                }
+                rankedDtm = rankedDtm && (forceRankedDtm || bytes < 3ull * count * kStreams);
+            }
+            if (!rankedDtm) {
+                for (int s = 0; s < kStreams; ++s) {
+                    dtmRank[s].reset(); lossRank[s].reset(); dtmWdl[s].reset();
+                }
+            }
+            CompactBuckets<Index, SingleStream> dtmBuckets(count, threads, false, false,
+                rankedDtm ? dtmRank : nullptr, rankedDtm ? lossRank : nullptr);
+            if (!dtmBuckets.allocated()) { errOut = "OOM compact DTM"; return false; }
+            if (seedCache.file) {
+                std::vector<uint8_t> raw, encoded;
+                for (uint64_t base = 0; base < count; base += kSeedMacro) {
+                    const uint64_t entries = std::min<uint64_t>(kSeedMacro, count - base);
+                    raw.resize(size_t(3 * entries * kStreams));
+                    uint32_t size = 0;
+                    if (std::fread(&size, sizeof(size), 1, seedCache.file) != 1 || !size || size > raw.size()) {
+                        errOut = "read capture seed cache header failed"; return false;
+                    }
+                    encoded.resize(size == raw.size() ? 0 : size);
+                    auto* data = encoded.empty() ? raw.data() : encoded.data();
+                    if (std::fread(data, 1, size, seedCache.file) != size ||
+                        (!encoded.empty() && !lz4_fast_decompress(data, size, raw.data(), raw.size()))) {
+                        errOut = "read capture seed cache block failed"; return false;
+                    }
+                    std::atomic<uint64_t> next{0};
+                    parallel_workers(threads, [&](int tid) {
+                        for (uint64_t lo; (lo = next.fetch_add(4096, std::memory_order_relaxed)) < entries;) {
+                            const uint64_t hi = std::min<uint64_t>(entries, lo + 4096);
+                            for (uint64_t i = lo; i < hi; ++i) {
+                                for (int s = 0; s < kStreams; ++s) {
+                                    const uint8_t* record = raw.data() + 3 * (i * kStreams + s);
+                                    dtmBuckets.seed(tid, s, Index(base + i),
+                                                    uint16_t(record[0] | (uint16_t(record[1]) << 8)), record[2]);
+                                }
+                            }
+                        }
+                    });
+                }
+                seedCache.close();
+                prof_mark("retro:seed-cache");
+            } else if (!seed_pass(dtmBuckets, true, false, false)) {
                 errOut = "retrograde distance overflow (2047-ply table limit)";
                 return false;
             }
@@ -4193,7 +4566,8 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                 return false;
             }
         }
-        prof_mark("retro:dtm");
+        for (int s = 0; s < kStreams; ++s) lossRank[s].reset();
+        prof_mark(rankedDtm ? "retro:dtm-rank" : "retro:dtm");
     } else {
         // Fold invalid positions into wdl[s] (code 3) and free valid[0..1] BEFORE allocating dtm[0..1]
         // when packInvalidDist is off (saves 0.25*N = ~11.8 GiB on KABCCKBPP!).
@@ -4211,47 +4585,62 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
             valid[0].reset();
             valid[1].reset();
         }
+        auto isValid = [&](int s, uint64_t i) {
+            return foldedValid ? wdl_get2(wdl[s].data(), i) != 3u : bm_get(valid[s].data(), i);
+        };
+        rankedRepDtm = forceRankedDtm || (count >= (1ull << 20) &&
+            effSolveBudget / count < uint64_t(3 * kStreams));
+        if (rankedRepDtm) {
+            uint64_t rankedBytes = 0;
+            for (int s = 0; s < kStreams && rankedRepDtm; ++s) {
+                rankedRepDtm = dtmRank[s].build(count, threads, [&](uint64_t i) { return isValid(s, i); });
+                rankedBytes += dtmRank[s].bytes() + sizeof(uint16_t) * dtmRank[s].size();
+            }
+            rankedRepDtm = rankedRepDtm && (forceRankedDtm || rankedBytes < count * sizeof(uint16_t) * kStreams);
+            if (!rankedRepDtm) for (auto& rank : dtmRank) rank.reset();
+        }
+        DtmPlaneView<true> indexedViews[2];
+        DtmPlaneView<false> denseViews[2];
+        uint64_t distanceBytes = 0;
         for (int s = 0; s < kStreams; ++s) {
-            if (!dtm[s].allocate((size_t)count, true)) { errOut = "OOM dtm"; return false; }
+            const uint64_t entries = rankedRepDtm ? dtmRank[s].size() : count;
+            if (!dtm[s].allocate(size_t(entries), true)) { errOut = "OOM dtm"; return false; }
+            indexedViews[s] = {dtm[s].data(), &dtmRank[s]};
+            denseViews[s] = {dtm[s].data()};
+            distanceBytes += dtm[s].size() * sizeof(uint16_t) + dtmRank[s].bytes();
         }
         const uint64_t stage5TableBytes =
-            count * sizeof(uint16_t) * kStreams +
+            distanceBytes +
             ((count + 3) / 4) * kStreams +
             (foldedValid ? 0ull : bmBytes * kStreams) +
             bmBytes * (uint64_t)(kStreams + 2);
         const uint64_t remDegBudget = calc_rep_dtm_remdeg_budget(
             solveBudgetBytes, totalHashBytes, deps.ram_used_bytes(), stage5TableBytes);
-        bool seedOk = false;
-        if (foldedValid) {
-            seedOk = seed_repetition_dtm_generic<Index, SingleStream>(
-                layout,
-                [&](int s, uint64_t i) -> bool {
-                    return ((wdl[s][i >> 2] >> ((i & 3) * 2)) & 3u) != 3u;
-                },
-                [&](int s, uint64_t i) -> uint8_t {
-                    return (uint8_t)((wdl[s][i >> 2] >> ((i & 3) * 2)) & 3u);
-                },
-                dtm, genCfg.thinkDoubleChase, fast_capture, threads, remDegBudget);
-        } else {
-            seedOk = seed_repetition_dtm_impl<Index, SingleStream>(
-                layout, valid, wdl, dtm, genCfg.thinkDoubleChase, fast_capture, threads, remDegBudget);
-        }
+        auto seedDtm = [&](auto& views) {
+            return seed_repetition_dtm_generic<Index, SingleStream>(
+                layout, isValid,
+                [&](int s, uint64_t i) { return wdl_get2(wdl[s].data(), i); },
+                views, genCfg.thinkDoubleChase, fast_capture, threads, remDegBudget);
+        };
+        const bool seedOk = rankedRepDtm ? seedDtm(indexedViews) : seedDtm(denseViews);
         if (!seedOk) {
             errOut = "retrograde distance overflow (repetition DTM seed)";
             return false;
         }
         wdl[0].reset(); wdl[1].reset();
-        prof_mark("retro:dtm-seed");
+        prof_mark(rankedRepDtm ? "retro:rep-rank" : "retro:dtm-seed");
 
-        uint16_t* dtmPtrs[2] = {dtm[0].data(), SingleStream ? nullptr : dtm[1].data()};
-        if (!refine_repetition_dtm_impl<Index, SingleStream>(
-                layout, dtmPtrs, genCfg.thinkDoubleChase, board_capture, threads)) {
+        auto refineDtm = [&](auto& views) {
+            return refine_repetition_dtm_impl<Index, SingleStream>(
+                layout, views, genCfg.thinkDoubleChase, fast_capture, threads);
+        };
+        if (!(rankedRepDtm ? refineDtm(indexedViews) : refineDtm(denseViews))) {
             errOut = "retrograde distance overflow (repetition DTM refine)";
             return false;
         }
         prof_mark("retro:dtm-ref");
 
-        if (!foldedValid) {
+        if (!foldedValid && !rankedRepDtm) {
             fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
                 for (int s = 0; s < kStreams; ++s)
                     for (uint64_t i = lo; i < hi; ++i)
@@ -4261,8 +4650,14 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
     }
 
     // ---- Phase A4: DTM stats + write .lzdtm ----
+    auto dtm_word = [&](int s, uint64_t i) -> uint16_t {
+        if (!rankedDtm && !rankedRepDtm) return dtm[s][i];
+        const uint64_t slot = dtmRank[s].slot(i);
+        if (slot != UINT64_MAX) return dtm[s][slot];
+        return rankedRepDtm || dtm_class(s, i) == 3 ? 0xFFFFu : 0u;
+    };
     StatBlock dtmStat;
-    const bool dtmHasSentinel = (!repRules) || (repRules && !genCfg.packInvalidDist);
+    const bool dtmHasSentinel = !repRules || !genCfg.packInvalidDist || rankedRepDtm;
     if (dtmHasSentinel) {
         // Compute DTM stats directly from 0xFFFF illegal markers (zero valid[] needed!).
         dtmStat = {};
@@ -4272,7 +4667,7 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
             const uint64_t nChunks = (count + 4095) / 4096;
             std::atomic<uint64_t> next{0};
             const bool deriveFromFlip = SingleStream && s == 1;
-            const uint16_t* dArr = dtm[deriveFromFlip ? 0 : s].data();
+            const int srcStream = deriveFromFlip ? 0 : s;
             parallel_workers(threads, [&](int tid) {
                 auto& P = parts[tid];
                 for (uint64_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < nChunks;) {
@@ -4280,7 +4675,7 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                     const uint64_t hi = std::min(count, lo + 4096);
                     for (uint64_t i = lo; i < hi; ++i) {
                         const uint64_t srcIdx = deriveFromFlip ? layout.flip_index(i) : i;
-                        const uint16_t raw = dArr[srcIdx];
+                        const uint16_t raw = dtm_word(srcStream, srcIdx);
                         if (raw == 0xFFFFu) { ++P.inv; continue; }
                         const uint16_t cval = raw & (kDtmWin | kDtmPly);
                         if (cval == 0) { ++P.zero; continue; }
@@ -4312,26 +4707,27 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         }
         if (repRules) {
             // Rep-rules path needs high flags (0xF000) masked off and 0xFFFF cleared before output.
-            fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
-                for (int s = 0; s < kStreams; ++s)
+            for (int s = 0; s < kStreams; ++s) {
+                fast_parallel_for(0, dtm[s].size(), 4096, threads, [&](uint64_t lo, uint64_t hi) {
                     for (uint64_t i = lo; i < hi; ++i)
                         dtm[s][i] = (dtm[s][i] == 0xFFFFu) ? 0u : (dtm[s][i] & (kDtmWin | kDtmPly));
-            });
+                });
+            }
         }
     } else {
         compute_dtm_stats(layout, valid, dtm, threads, dtmStat);
         if (!genCfg.packInvalidDist) { valid[0].reset(); valid[1].reset(); }
     }
 
-    const bool keepDtmSentinelForWrite = !repRules;
+    const bool keepDtmSentinelForWrite = !repRules || rankedRepDtm;
     {
         bool dtmEmpty[2] = {true, true};
         for (unsigned s = 0; s < streamCount; ++s) {
             dtmEmpty[s] = (dtmStat.longwinCount[s] == 0 && dtmStat.normalCount[s] == 0);
         }
-        const uint64_t liveBytes = deps.ram_used_bytes()
-            + count * sizeof(uint16_t) * kStreams
-            + (valid[0].empty() ? 0ull : bmBytes * kStreams);
+        uint64_t liveBytes = deps.ram_used_bytes() + (valid[0].empty() ? 0ull : bmBytes * kStreams);
+        for (int s = 0; s < kStreams; ++s)
+            liveBytes += dtm[s].size() * sizeof(uint16_t) + dtmRank[s].bytes() + dtmWdl[s].size();
         const uint64_t compBudget = calc_compress_mem_budget(totalHashBytes, liveBytes);
         constexpr size_t kLzdtBlock = 0x100000;
         const std::string dtmPath = "dtm/" + name + ".lzdtm";
@@ -4339,11 +4735,11 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         if (keepDtmSentinelForWrite) {
             dtmProd = [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
                 constexpr uint64_t kWordsPerBlk = kLzdtBlock / sizeof(uint16_t);
-                const uint16_t* src = dtm[s].data() + uint64_t(b) * kWordsPerBlk;
+                const uint64_t base = uint64_t(b) * kWordsPerBlk;
                 uint16_t* out = reinterpret_cast<uint16_t*>(dst);
                 const size_t nWords = len / sizeof(uint16_t);
                 for (size_t k = 0; k < nWords; ++k) {
-                    const uint16_t v = src[k];
+                    const uint16_t v = dtm_word(s, base + k);
                     out[k] = (v == 0xFFFFu) ? 0u : v;
                 }
             };
@@ -4353,10 +4749,19 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                 std::memcpy(dst, base + uint64_t(b) * kLzdtBlock, len);
             };
         }
+        ValidBitsProducer dtmValid = repRules ? make_valid_producer() : make_sentinel_valid_producer(dtm);
+        if (rankedDtm && genCfg.packInvalidDist) {
+            dtmValid = [&](unsigned s, uint32_t b, uint8_t* dst, size_t entries) {
+                const uint64_t base = uint64_t(b) * kLzdtBlock / sizeof(uint16_t);
+                std::memset(dst, 0, (entries + 7) / 8);
+                for (size_t i = 0; i < entries; ++i)
+                    if (dtm_class(s, base + i) != 3) bm_set(dst, i);
+            };
+        }
         if (!write_lzdt_stream(
                 dtmPath, 0xC7B382A6u, count, streamCount, dtmEmpty,
                 dtmProd, auxKey, genCfg.threads, 0,
-                repRules ? make_valid_producer() : make_sentinel_valid_producer(dtm),
+                dtmValid,
                 genCfg.packInvalidDist ? &u16Strides : nullptr,
                 compBudget)) {
             errOut = "write .lzdtm failed";
@@ -4371,7 +4776,7 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
     }
 
     const char* dumpDtm = std::getenv("XQ_DUMP_DTM");
-    if (keepDtmSentinelForWrite && (parentRefs > 0 || dumpDtm)) {
+    if (!rankedDtm && !rankedRepDtm && keepDtmSentinelForWrite && (parentRefs > 0 || dumpDtm)) {
         fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
             for (int s = 0; s < kStreams; ++s)
                 for (uint64_t i = lo; i < hi; ++i)
@@ -4382,12 +4787,25 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         for (int s2 = 0; s2 < kStreams; ++s2) {
             const std::string p = std::string(dumpDtm) + name + ".s" + (char)('0' + s2);
             FILE* f = std::fopen(p.c_str(), "wb");
-            if (f) { std::fwrite(dtm[s2].data(), 2, (size_t)count, f); std::fclose(f); }
+            if (!f) continue;
+            if (!rankedDtm && !rankedRepDtm) std::fwrite(dtm[s2].data(), 2, size_t(count), f);
+            else {
+                std::vector<uint16_t> block(16384);
+                for (uint64_t base = 0; base < count; base += block.size()) {
+                    const size_t entries = size_t(std::min<uint64_t>(count - base, block.size()));
+                    for (size_t i = 0; i < entries; ++i) {
+                        const uint16_t v = dtm_word(s2, base + i);
+                        block[i] = v == 0xFFFFu ? 0u : v;
+                    }
+                    std::fwrite(block.data(), sizeof(uint16_t), entries, f);
+                }
+            }
+            std::fclose(f);
         }
     }
 
     // Hand off finished DTM planes to DepStore (evicted immediately if parentRefs == 0).
-    deps.store_from_ram(sig, sym, cfg, dtm, parentRefs, genCfg.threads);
+    if (!rankedDtm && !rankedRepDtm) deps.store_from_ram(sig, sym, cfg, dtm, parentRefs, genCfg.threads);
     return true;
 }
 
@@ -4406,37 +4824,44 @@ bool seed_repetition_dtm_from_wdl_fn(
     int threads,
     uint64_t remDegBudgetBytes) {
     if (!layout.count) return false;
+    DtmPlaneView<false> planes[2] = {{dtm[0].data()}, {dtm[1].data()}};
     if (layout.count <= UINT32_MAX) {
         return singleStream
-            ? seed_repetition_dtm_generic<uint32_t, true>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads, remDegBudgetBytes)
-            : seed_repetition_dtm_generic<uint32_t, false>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads, remDegBudgetBytes);
+            ? seed_repetition_dtm_generic<uint32_t, true>(layout, isValid, wdlClass, planes, thinkDoubleChase, fastCapture, threads, remDegBudgetBytes)
+            : seed_repetition_dtm_generic<uint32_t, false>(layout, isValid, wdlClass, planes, thinkDoubleChase, fastCapture, threads, remDegBudgetBytes);
     }
     return singleStream
-        ? seed_repetition_dtm_generic<uint64_t, true>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads, remDegBudgetBytes)
-        : seed_repetition_dtm_generic<uint64_t, false>(layout, isValid, wdlClass, dtm, thinkDoubleChase, fastCapture, threads, remDegBudgetBytes);
+        ? seed_repetition_dtm_generic<uint64_t, true>(layout, isValid, wdlClass, planes, thinkDoubleChase, fastCapture, threads, remDegBudgetBytes)
+        : seed_repetition_dtm_generic<uint64_t, false>(layout, isValid, wdlClass, planes, thinkDoubleChase, fastCapture, threads, remDegBudgetBytes);
 }
 
 bool refine_repetition_dtm_fast(const RetroLayout& layout,
                                 uint16_t* dtmPlanes[2], bool singleStream,
                                 bool thinkDoubleChase,
-                                const std::function<uint16_t(uint8_t, int, const Board&)>& capture,
+                                const std::function<uint16_t(uint8_t, int, const RetroLayout::Position&, int, int)>& capture,
                                 int threads) {
     if (!layout.count) return false;
+    DtmPlaneView<false> planes[2] = {{dtmPlanes[0]}, {dtmPlanes[1]}};
     if (layout.count <= UINT32_MAX) {
         return singleStream
-            ? refine_repetition_dtm_impl<uint32_t, true>(layout, dtmPlanes, thinkDoubleChase, capture, threads)
-            : refine_repetition_dtm_impl<uint32_t, false>(layout, dtmPlanes, thinkDoubleChase, capture, threads);
+            ? refine_repetition_dtm_impl<uint32_t, true>(layout, planes, thinkDoubleChase, capture, threads)
+            : refine_repetition_dtm_impl<uint32_t, false>(layout, planes, thinkDoubleChase, capture, threads);
     }
     return singleStream
-        ? refine_repetition_dtm_impl<uint64_t, true>(layout, dtmPlanes, thinkDoubleChase, capture, threads)
-        : refine_repetition_dtm_impl<uint64_t, false>(layout, dtmPlanes, thinkDoubleChase, capture, threads);
+        ? refine_repetition_dtm_impl<uint64_t, true>(layout, planes, thinkDoubleChase, capture, threads)
+        : refine_repetition_dtm_impl<uint64_t, false>(layout, planes, thinkDoubleChase, capture, threads);
 }
 
 bool refine_repetition_dtm(TableCtx& tc, bool thinkDoubleChase, const DtmCaptureLookup& capture) {
     if (!tc.count || tc.dtm[0].size() != tc.count || tc.dtm[1].size() != tc.count) return false;
     RetroLayout layout(tc.cfg, false);
     uint16_t* ptrs[2] = {tc.dtm[0].data(), tc.dtm[1].data()};
-    return refine_repetition_dtm_fast(layout, ptrs, false, thinkDoubleChase, capture, 1);
+    return refine_repetition_dtm_fast(layout, ptrs, false, thinkDoubleChase,
+        [&](uint8_t victim, int stream, const RetroLayout::Position& p, int from, int to) {
+            Board child = p.board;
+            child.make(make_move(from, to));
+            return capture(victim, stream, child);
+        }, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -4965,6 +5390,12 @@ RouteDecision decide_table_route(const MaterialSignature& sigCanonical,
 // Generator driver (pruned incremental closure, verification, locality scheduling)
 // ---------------------------------------------------------------------------
 Generator::Generator(const GenConfig& cfg) : cfg_(cfg) {
+#ifdef _WIN32
+    if (const char* arena = std::getenv("XQ_WIN_ARENA")) {
+        if (std::strcmp(arena, "1") == 0 && cfg.hashMB <= (SIZE_MAX >> 20))
+            LargeBufArena::instance().reserve(size_t(cfg.hashMB) << 20);
+    }
+#endif
     const uint64_t totalBytes = mul_sat(cfg_.hashMB, 1024ull * 1024ull);
     const uint64_t depRam = cfg_.depRamMB > 0
         ? mul_sat(cfg_.depRamMB, 1024ull * 1024ull)
@@ -5418,14 +5849,98 @@ int Generator::generate_batch(const std::vector<std::string>& names) {
         return allFeasible ? (int)(skippedTargetCount + scheduled.size()) : 0;
     }
 
+    int tableJobs = 1;
+    if (const char* value = std::getenv("XQ_SMALL_TABLE_JOBS")) {
+        const long requested = std::strtol(value, nullptr, 10);
+        tableJobs = int(std::clamp(requested, 1L, long(std::max(1, std::min(cfg_.threads, 8)))));
+    }
+    if (keepMainWdl_ || cfg_.depRamMB || cfg_.depLruMB || cfg_.tmpLimitMB ||
+        std::getenv("XQ_DUMP_DTC") || std::getenv("XQ_DUMP_DTM")) tableJobs = 1;
+    tableJobs = int(std::min<uint64_t>(tableJobs, std::max<uint64_t>(1, cfg_.hashMB / 256)));
+
     int written = (int)skippedTargetCount;
-    for (size_t idx = 0; idx < scheduled.size(); ++idx) {
-        const uint64_t key = scheduled[idx];
-        const auto& s = keyToSig[key];
-        const bool sym = (s.red == s.black);
-        if (!generate_one(s, sym, refCounts[key], idx + 1, scheduled.size())) return 0;
-        deps_.release_children(s);
-        ++written;
+    size_t idx = 0;
+    while (idx < scheduled.size()) {
+        struct SmallTask {
+            uint64_t key;
+            std::vector<std::pair<uint64_t, std::string>> deps;
+        };
+        std::vector<SmallTask> batch;
+        for (size_t i = idx; tableJobs > 1 && i < scheduled.size() && batch.size() < size_t(tableJobs); ++i) {
+            const uint64_t key = scheduled[i];
+            const auto& rank = keyToRank.at(key);
+            if (rank.logicalEntryCount > 10000000 || (cfg_.mode != SolverMode::Auto &&
+                cfg_.mode != SolverMode::Compact)) break;
+            SmallTask task{key, {}};
+            bool allReady = true;
+            for (uint64_t child : direct_child_keys(keyToSig.at(key))) {
+                const auto* path = deps_.disk_path(child);
+                if (!path || !file_exists_nonempty(*path)) { allReady = false; break; }
+                task.deps.emplace_back(child, *path);
+            }
+            if (!allReady) break;
+            batch.push_back(std::move(task));
+        }
+        const uint64_t residentMiB = (deps_.ram_used_bytes() + deps_.lru_budget_bytes() + (1ull << 20) - 1) >> 20;
+        const uint64_t batchBudget = cfg_.hashMB > residentMiB ? cfg_.hashMB - residentMiB : 0;
+        if (batch.size() < 2 || batchBudget / batch.size() < 256) {
+            const uint64_t key = scheduled[idx];
+            const auto& sig = keyToSig.at(key);
+            if (!generate_one(sig, sig.red == sig.black, refCounts.at(key), idx + 1, scheduled.size())) return 0;
+            deps_.release_children(sig);
+            ++idx;
+            ++written;
+            continue;
+        }
+        if (prof_enabled()) std::fprintf(stderr, "[prof] small-batch %zu tables\n", batch.size());
+        GenConfig workerCfg = cfg_;
+        workerCfg.mode = SolverMode::Compact;
+        workerCfg.threads = 1;
+        workerCfg.hashMB = batchBudget / batch.size();
+        std::vector<std::vector<std::string>> batchErrors(batch.size());
+        fast_parallel_for(0, batch.size(), 1, int(batch.size()), [&](uint64_t lo, uint64_t hi) {
+            for (size_t i = size_t(lo); i < hi; ++i) {
+                const auto& task = batch[i];
+                const auto& sig = keyToSig.at(task.key);
+                const std::string name = material_name(sig);
+                GenConfig localCfg = workerCfg;
+                localCfg.tmpDir += "/job_" + name;
+#ifdef _WIN32
+                const bool created = CreateDirectoryA(localCfg.tmpDir.c_str(), nullptr) != 0;
+#else
+                const bool created = mkdir(localCfg.tmpDir.c_str(), 0700) == 0;
+#endif
+                if (!created) { batchErrors[i].push_back("cannot create job directory for " + name); continue; }
+                {
+                    Generator worker(localCfg);
+                    for (const auto& child : task.deps) worker.deps_.register_disk_path(child.first, child.second);
+                    if (!worker.generate_one(sig, sig.red == sig.black, refCounts.at(task.key),
+                                             idx + i + 1, scheduled.size())) {
+                        batchErrors[i] = worker.errors();
+                        if (batchErrors[i].empty()) batchErrors[i].push_back("generation failed for " + name);
+                    }
+                }
+#ifdef _WIN32
+                RemoveDirectoryA(localCfg.tmpDir.c_str());
+#else
+                rmdir(localCfg.tmpDir.c_str());
+#endif
+            }
+        });
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const auto key = batch[i].key;
+            const auto& sig = keyToSig.at(key);
+            if (!batchErrors[i].empty()) {
+                // The serial scheduler retains the full budget and can reuse earlier outputs.
+                if (!generate_one(sig, sig.red == sig.black, refCounts.at(key), idx + i + 1, scheduled.size()))
+                    return 0;
+            } else if (refCounts.at(key) > 0) {
+                deps_.register_disk_path(key, "dtm/" + material_name(sig) + ".lzdtm");
+            }
+            deps_.release_children(sig);
+            ++written;
+        }
+        idx += batch.size();
     }
     return written;
 }

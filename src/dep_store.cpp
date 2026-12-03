@@ -259,11 +259,16 @@ bool DepStore::spill_to_lz4(DepTable& dep, int threads) {
             std::atomic<uint64_t> next{0};
             parallel_workers(workers, [&](int) {
                 std::vector<uint8_t> tmp(maxComp);
+                std::vector<uint16_t> expanded(dep.narrow ? kDepBlockEntries : 0);
                 for (uint64_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < cnt;) {
                     const uint64_t b = base + k;
                     const uint64_t start = b * kDepBlockEntries;
                     const size_t nEnt = (size_t)std::min<uint64_t>(kDepBlockEntries, dep.count - start);
-                    const uint8_t* raw = reinterpret_cast<const uint8_t*>(dep.ram[s].data() + start);
+                    if (dep.narrow) {
+                        for (size_t i = 0; i < nEnt; ++i) expanded[i] = dep.ram_entry(s, start + i);
+                    }
+                    const uint8_t* raw = reinterpret_cast<const uint8_t*>(
+                        dep.narrow ? expanded.data() : dep.ram[s].data() + start);
                     const size_t rawBytes = nEnt * sizeof(uint16_t);
 
                     bool z = true;
@@ -312,7 +317,9 @@ bool DepStore::spill_to_lz4(DepTable& dep, int threads) {
     dep.lz4Path = path;
     dep.onDisk = true;
 
-    const uint64_t freed = dep.count * sizeof(uint16_t) * streams;
+    const uint64_t freed = dep.ram_bytes();
+    dep.ram8[0].reset();
+    dep.ram8[1].reset();
     dep.ram[0].reset();
     dep.ram[1].reset();
     dep.inRam = false;
@@ -326,8 +333,8 @@ void DepStore::ensure_ram_headroom(uint64_t neededBytes, uint64_t protectedKey, 
         DepTable* victim = nullptr;
         uint64_t maxBytes = 0;
         for (auto& kv : tables_) {
-            if (kv.first == protectedKey || !kv.second->inRam) continue;
-            const uint64_t sz = kv.second->count * sizeof(uint16_t) * (kv.second->symmetric ? 1u : 2u);
+            if (kv.first == protectedKey || !kv.second->inRam || kv.second->wdlOnly) continue;
+            const uint64_t sz = kv.second->ram_bytes();
             if (sz > maxBytes) { maxBytes = sz; victim = kv.second.get(); }
         }
         if (!victim) break;
@@ -353,14 +360,38 @@ bool DepStore::store_from_ram(const MaterialSignature& canonSig, bool symmetric,
     dep->cfg = cfg;
     dep->count = cfg.logicalEntryCount;
     dep->refCount = refCount;
-    if (symmetric) dep->symLayout.reset(new RetroLayout(cfg, true));
+    if (symmetric) dep->symLayout.reset(new RetroLayout(cfg, true, /*buildMoves=*/false));
 
     const unsigned streams = symmetric ? 1u : 2u;
-    const uint64_t bytes = dep->count * sizeof(uint16_t) * streams;
-
-    dep->ram[0] = std::move(dtm[0]);
-    if (!symmetric) dep->ram[1] = std::move(dtm[1]);
-    else dtm[1].reset();
+    const uint64_t freeBytes = ramBudgetBytes_ > ramUsedBytes_ ? ramBudgetBytes_ - ramUsedBytes_ : 0;
+    dep->narrow = dep->count <= freeBytes / streams;
+    for (unsigned s = 0; s < streams && dep->narrow; ++s) {
+        for (size_t i = 0; i < dep->count; ++i) {
+            uint8_t byte;
+            if (!DepTable::encode_narrow(dtm[s][i], byte)) { dep->narrow = false; break; }
+        }
+    }
+    if (dep->narrow) {
+        for (unsigned s = 0; s < streams; ++s) {
+            if (!dep->ram8[s].allocate(size_t(dep->count), false, threads)) {
+                dep->narrow = false;
+                dep->ram8[0].reset(); dep->ram8[1].reset();
+                break;
+            }
+        }
+    }
+    for (unsigned s = 0; s < streams; ++s) {
+        if (!dep->narrow) {
+            dep->ram[s] = std::move(dtm[s]);
+            continue;
+        }
+        fast_parallel_for(0, dep->count, 16384, threads, [&](uint64_t lo, uint64_t hi) {
+            for (uint64_t i = lo; i < hi; ++i) DepTable::encode_narrow(dtm[s][i], dep->ram8[s][i]);
+        });
+        dtm[s].reset();
+    }
+    if (symmetric) dtm[1].reset();
+    const uint64_t bytes = dep->ram_bytes();
     dep->inRam = true;
     ramUsedBytes_ += bytes;
 
@@ -376,7 +407,7 @@ bool DepStore::store_from_ram(const MaterialSignature& canonSig, bool symmetric,
 
 bool DepStore::store_from_lzdtm_file(const MaterialSignature& canonSig, bool symmetric,
                                      const RankConfig& cfg, const std::string& lzdtmPath,
-                                     int refCount, int threads) {
+                                     int refCount, int threads, bool wdlOnly) {
     const uint64_t key = pack_material_key(canonSig);
     diskPaths_[key] = lzdtmPath;
     if (refCount <= 0) return true;
@@ -389,10 +420,59 @@ bool DepStore::store_from_lzdtm_file(const MaterialSignature& canonSig, bool sym
     dep->cfg = cfg;
     dep->count = cfg.logicalEntryCount;
     dep->refCount = refCount;
-    if (symmetric) dep->symLayout.reset(new RetroLayout(cfg, true));
+    if (symmetric) dep->symLayout.reset(new RetroLayout(cfg, true, /*buildMoves=*/false));
 
     const unsigned streams = symmetric ? 1u : 2u;
     const uint64_t bytes = dep->count * sizeof(uint16_t) * streams;
+    // Try streaming into bytes when it fits without evicting current dependencies.
+    // Verify every stored word, including illegal-slot fill values from old files.
+    const size_t entriesPerPlane = size_t(wdlOnly ? (dep->count + 3) / 4 : dep->count);
+    const uint64_t narrowBytes = uint64_t(entriesPerPlane) * streams;
+    if (ramUsedBytes_ <= ramBudgetBytes_ && narrowBytes <= ramBudgetBytes_ - ramUsedBytes_) {
+        LzdtFileMeta narrowMeta;
+        bool fits = read_lzdt_meta(lzdtmPath, narrowMeta) && narrowMeta.mirrorCount == streams;
+        for (unsigned s = 0; s < streams && fits; ++s) {
+            const auto& stream = narrowMeta.stream[s];
+            if (stream.active && (!stream.numBlocks ||
+                uint64_t(stream.numBlocks - 1) * stream.blockBytes + stream.tailRem != 2 * dep->count)) {
+                fits = false;
+                break;
+            }
+            fits = dep->ram8[s].allocate(entriesPerPlane, wdlOnly || !stream.active, threads);
+        }
+        if (fits) {
+            const bool readOk = read_lzdt_stream(lzdtmPath, threads,
+                [&](unsigned s, uint32_t block, const uint8_t* raw, size_t len) {
+                    if (!fits) return;
+                    const uint64_t base = uint64_t(block) * narrowMeta.stream[s].blockBytes / 2;
+                    if ((len & 1) || base > dep->count || len / 2 > dep->count - base) {
+                        fits = false;
+                        return;
+                    }
+                    for (size_t i = 0; i < len / 2; ++i) {
+                        const uint16_t word = uint16_t(raw[2 * i] | (uint16_t(raw[2 * i + 1]) << 8));
+                        if (wdlOnly) {
+                            const uint64_t index = base + i;
+                            dep->ram8[s][index / 4] |= uint8_t(DepTable::wdl_class(word) << (2 * (index % 4)));
+                            continue;
+                        }
+                        if (!DepTable::encode_narrow(word, dep->ram8[s][base + i])) {
+                            fits = false;
+                            break;
+                        }
+                    }
+                });
+            if (readOk && fits) {
+                dep->narrow = !wdlOnly;
+                dep->wdlOnly = wdlOnly;
+                dep->inRam = true;
+                ramUsedBytes_ += narrowBytes;
+                tables_[key] = std::move(dep);
+                return true;
+            }
+        }
+        dep->ram8[0].reset(); dep->ram8[1].reset();
+    }
     ensure_ram_headroom(bytes, key, threads);
 
     if (ramUsedBytes_ + bytes <= ramBudgetBytes_) {
@@ -477,10 +557,16 @@ bool DepStore::store_from_lzdtm_file(const MaterialSignature& canonSig, bool sym
     return true;
 }
 
-const DepTable* DepStore::ensure_loaded(const MaterialSignature& canonSig, int threads) {
+const DepTable* DepStore::ensure_loaded(const MaterialSignature& canonSig, int threads, bool wdlOnly) {
     const uint64_t key = pack_material_key(canonSig);
     auto it = tables_.find(key);
-    if (it != tables_.end()) return it->second.get();
+    if (it != tables_.end() && (wdlOnly || !it->second->wdlOnly)) return it->second.get();
+    int loadedRefs = 0;
+    if (it != tables_.end()) {
+        loadedRefs = it->second->refCount;
+        ramUsedBytes_ -= it->second->ram_bytes();
+        tables_.erase(it);
+    }
     auto dit = diskPaths_.find(key);
     if (dit == diskPaths_.end()) return nullptr;
     auto cfgOpt = build_rank_config(canonSig);
@@ -489,12 +575,13 @@ const DepTable* DepStore::ensure_loaded(const MaterialSignature& canonSig, int t
     int plannedRefs = 1;
     auto pit = plannedRefCounts_.find(key);
     if (pit != plannedRefCounts_.end() && pit->second > 0) plannedRefs = pit->second;
-    if (!store_from_lzdtm_file(canonSig, sym, *cfgOpt, dit->second, plannedRefs, threads))
+    if (!store_from_lzdtm_file(canonSig, sym, *cfgOpt, dit->second,
+                              loadedRefs > 0 ? loadedRefs : plannedRefs, threads, wdlOnly))
         return nullptr;
     return find(key);
 }
 
-void DepStore::release_children(const MaterialSignature& parentSig) {
+void DepStore::release_children(const MaterialSignature& parentSig, bool exclusiveOnly) {
     std::set<uint64_t> childKeys;
     auto add_drop = [&](MaterialSignature s) {
         const bool has = s.red.rook || s.red.knight || s.red.cannon || s.red.pawn ||
@@ -518,11 +605,18 @@ void DepStore::release_children(const MaterialSignature& parentSig) {
 
     for (uint64_t ck : childKeys) {
         auto it = tables_.find(ck);
-        if (it == tables_.end()) continue;
-        if (--it->second->refCount <= 0) {
+        const auto planned = plannedRefCounts_.find(ck);
+        if (it == tables_.end()) {
+            if (!exclusiveOnly && planned != plannedRefCounts_.end() && --planned->second <= 0)
+                plannedRefCounts_.erase(planned);
+            continue;
+        }
+        if (exclusiveOnly && it->second->refCount > 1) continue;
+        const int remaining = --it->second->refCount;
+        if (planned != plannedRefCounts_.end()) planned->second = remaining;
+        if (remaining <= 0) {
             if (it->second->inRam) {
-                const uint64_t freed = it->second->count * sizeof(uint16_t) *
-                                       (it->second->symmetric ? 1u : 2u);
+                const uint64_t freed = it->second->ram_bytes();
                 ramUsedBytes_ = (ramUsedBytes_ > freed) ? (ramUsedBytes_ - freed) : 0;
             }
             if (it->second->onDisk) {
@@ -539,7 +633,7 @@ uint16_t DepStore::probe(const DepTable& dep, int stream, uint64_t index) {
         index = dep.symLayout->flip_index(index);
         stream = 0;
     }
-    if (dep.inRam) return dep.ram[stream][index];
+    if (dep.inRam) return dep.ram_entry(stream, index);
     if (dep.onDisk) return lru_.read_entry(dep, stream, index);
     return 0xFFFFu;
 }
@@ -566,7 +660,7 @@ uint16_t DepStore::probe_capture(const DepTable& dep, int stream, bool flipped,
     const int finalStream = dep.symmetric ? 0 : (stream ^ (flipped ? 1 : 0));
     if (!parentLayout.capture_child_index(pos, from, to, dep.cfg, finalFlip, idx))
         return 0xFFFFu;
-    if (dep.inRam) return dep.ram[finalStream][idx];
+    if (dep.inRam) return dep.ram_entry(finalStream, idx);
     if (dep.onDisk) return lru_.read_entry(dep, finalStream, idx);
     return 0xFFFFu;
 }
@@ -575,8 +669,11 @@ void DepStore::probe_batch(const DepTable& dep, int stream,
                            const uint64_t* indices, uint16_t* results, size_t n) {
     if (n == 0) return;
     if (dep.inRam && !(dep.symmetric && stream == 1)) {
-        const uint16_t* ptr = dep.ram[stream].data();
-        for (size_t i = 0; i < n; ++i) results[i] = ptr[indices[i]];
+        constexpr size_t lookahead = 16;
+        for (size_t i = 0; i < n; ++i) {
+            if (i + lookahead < n) dep.prefetch_entry(stream, indices[i + lookahead]);
+            results[i] = dep.ram_entry(stream, indices[i]);
+        }
         return;
     }
     // Sort by (blockIdx, origIdx) so each 32 KiB LZ4 block is decompressed ONCE!
@@ -589,8 +686,7 @@ void DepStore::probe_batch(const DepTable& dep, int stream,
     }
     std::sort(reqs.begin(), reqs.end(), [](const Req& a, const Req& b) { return a.idx < b.idx; });
     if (dep.inRam) {
-        const uint16_t* ptr = dep.ram[st].data();
-        for (const auto& r : reqs) results[r.orig] = ptr[r.idx];
+        for (const auto& r : reqs) results[r.orig] = dep.ram_entry(st, r.idx);
         return;
     }
     if (dep.streamAllZero[st]) {
