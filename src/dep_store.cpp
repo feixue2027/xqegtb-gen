@@ -259,16 +259,16 @@ bool DepStore::spill_to_lz4(DepTable& dep, int threads) {
             std::atomic<uint64_t> next{0};
             parallel_workers(workers, [&](int) {
                 std::vector<uint8_t> tmp(maxComp);
-                std::vector<uint16_t> expanded(dep.narrow ? kDepBlockEntries : 0);
+                std::vector<uint16_t> expanded((dep.narrow || dep.sparse) ? kDepBlockEntries : 0);
                 for (uint64_t k; (k = next.fetch_add(1, std::memory_order_relaxed)) < cnt;) {
                     const uint64_t b = base + k;
                     const uint64_t start = b * kDepBlockEntries;
                     const size_t nEnt = (size_t)std::min<uint64_t>(kDepBlockEntries, dep.count - start);
-                    if (dep.narrow) {
+                    if (dep.narrow || dep.sparse) {
                         for (size_t i = 0; i < nEnt; ++i) expanded[i] = dep.ram_entry(s, start + i);
                     }
                     const uint8_t* raw = reinterpret_cast<const uint8_t*>(
-                        dep.narrow ? expanded.data() : dep.ram[s].data() + start);
+                        (dep.narrow || dep.sparse) ? expanded.data() : dep.ram[s].data() + start);
                     const size_t rawBytes = nEnt * sizeof(uint16_t);
 
                     bool z = true;
@@ -322,6 +322,8 @@ bool DepStore::spill_to_lz4(DepTable& dep, int threads) {
     dep.ram8[1].reset();
     dep.ram[0].reset();
     dep.ram[1].reset();
+    for (auto& rank : dep.sparseRank) rank.reset();
+    dep.sparse = false;
     dep.inRam = false;
     ramUsedBytes_ = (ramUsedBytes_ > freed) ? (ramUsedBytes_ - freed) : 0;
     return true;
@@ -363,13 +365,28 @@ bool DepStore::store_from_ram(const MaterialSignature& canonSig, bool symmetric,
     if (symmetric) dep->symLayout.reset(new RetroLayout(cfg, true, /*buildMoves=*/false));
 
     const unsigned streams = symmetric ? 1u : 2u;
+    const uint64_t denseBytes = dep->count * sizeof(uint16_t) * streams;
     const uint64_t freeBytes = ramBudgetBytes_ > ramUsedBytes_ ? ramBudgetBytes_ - ramUsedBytes_ : 0;
-    dep->narrow = dep->count <= freeBytes / streams;
-    for (unsigned s = 0; s < streams && dep->narrow; ++s) {
-        for (size_t i = 0; i < dep->count; ++i) {
-            uint8_t byte;
-            if (!DepTable::encode_narrow(dtm[s][i], byte)) { dep->narrow = false; break; }
+    const bool forceCompact = (std::getenv("XQ_FORCE_COMPACT_DEPS") != nullptr);
+    const bool wantShrink = forceCompact || (denseBytes > freeBytes) ||
+                            (ramUsedBytes_ + denseBytes > (ramBudgetBytes_ * 3ull) / 4ull);
+    dep->narrow = wantShrink && (dep->count <= freeBytes / streams);
+    if (dep->narrow) {
+        std::atomic<bool> ok{true};
+        for (unsigned s = 0; s < streams && ok.load(std::memory_order_relaxed); ++s) {
+            const uint16_t* src = dtm[s].data();
+            fast_parallel_for(0, dep->count, 16384, threads, [&](uint64_t lo, uint64_t hi) {
+                if (!ok.load(std::memory_order_relaxed)) return;
+                for (uint64_t i = lo; i < hi; ++i) {
+                    uint8_t byte;
+                    if (!DepTable::encode_narrow(src[i], byte)) {
+                        ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            });
         }
+        dep->narrow = ok.load(std::memory_order_relaxed);
     }
     if (dep->narrow) {
         for (unsigned s = 0; s < streams; ++s) {
@@ -380,7 +397,42 @@ bool DepStore::store_from_ram(const MaterialSignature& canonSig, bool symmetric,
             }
         }
     }
-    for (unsigned s = 0; s < streams; ++s) {
+    if (wantShrink && !dep->narrow && PositionRank::storage_bytes(dep->count) * streams < freeBytes) {
+        uint64_t sparseBytes = 0;
+        dep->sparse = true;
+        for (unsigned s = 0; s < streams && dep->sparse; ++s) {
+            auto& rank = dep->sparseRank[s];
+            dep->sparse = rank.build(dep->count, threads, [&](uint64_t i) { return dtm[s][i] != 0; });
+            sparseBytes += rank.bytes() + sizeof(uint16_t) * rank.size();
+        }
+        dep->sparse = dep->sparse && sparseBytes < denseBytes && sparseBytes <= freeBytes;
+        for (unsigned s = 0; s < streams && dep->sparse; ++s)
+            dep->sparse = dep->ram[s].allocate(size_t(dep->sparseRank[s].size()), false, threads);
+        if (dep->sparse) {
+            for (unsigned s = 0; s < streams; ++s) {
+                const uint16_t* src = dtm[s].data();
+                uint16_t* dst = dep->ram[s].data();
+                const auto& rank = dep->sparseRank[s];
+                const uint64_t nBlocks = (dep->count + 447) / 448;
+                fast_parallel_for(0, nBlocks, 128, threads, [&](uint64_t lo, uint64_t hi) {
+                    for (uint64_t b = lo; b < hi; ++b) {
+                        const uint64_t base = b * 448;
+                        const uint64_t end = std::min<uint64_t>(448, dep->count - base);
+                        uint64_t out = rank.block_prefix(b);
+                        for (uint64_t j = 0; j < end; ++j) {
+                            const uint16_t w = src[base + j];
+                            if (w) dst[out++] = w;
+                        }
+                    }
+                });
+                dtm[s].reset();
+            }
+        } else {
+            for (auto& rank : dep->sparseRank) rank.reset();
+            for (auto& plane : dep->ram) plane.reset();
+        }
+    }
+    for (unsigned s = 0; s < streams && !dep->sparse; ++s) {
         if (!dep->narrow) {
             dep->ram[s] = std::move(dtm[s]);
             continue;
@@ -424,11 +476,14 @@ bool DepStore::store_from_lzdtm_file(const MaterialSignature& canonSig, bool sym
 
     const unsigned streams = symmetric ? 1u : 2u;
     const uint64_t bytes = dep->count * sizeof(uint16_t) * streams;
-    // Try streaming into bytes when it fits without evicting current dependencies.
-    // Verify every stored word, including illegal-slot fill values from old files.
+    const bool forceCompact = (std::getenv("XQ_FORCE_COMPACT_DEPS") != nullptr);
+    const bool wantShrink = wdlOnly || forceCompact ||
+                            (ramUsedBytes_ + bytes > (ramBudgetBytes_ * 3ull) / 4ull);
+    // Try streaming into bytes when WDL-only or RAM is getting tight (avoids double/triple
+    // LZMA decompression passes when full u16 fits comfortably inside DepStore RAM budget).
     const size_t entriesPerPlane = size_t(wdlOnly ? (dep->count + 3) / 4 : dep->count);
     const uint64_t narrowBytes = uint64_t(entriesPerPlane) * streams;
-    if (ramUsedBytes_ <= ramBudgetBytes_ && narrowBytes <= ramBudgetBytes_ - ramUsedBytes_) {
+    if (wantShrink && ramUsedBytes_ <= ramBudgetBytes_ && narrowBytes <= ramBudgetBytes_ - ramUsedBytes_) {
         LzdtFileMeta narrowMeta;
         bool fits = read_lzdt_meta(lzdtmPath, narrowMeta) && narrowMeta.mirrorCount == streams;
         for (unsigned s = 0; s < streams && fits; ++s) {
@@ -472,6 +527,59 @@ bool DepStore::store_from_lzdtm_file(const MaterialSignature& canonSig, bool sym
             }
         }
         dep->ram8[0].reset(); dep->ram8[1].reset();
+    }
+    const uint64_t remainingBytes = ramBudgetBytes_ > ramUsedBytes_ ? ramBudgetBytes_ - ramUsedBytes_ : 0;
+    if (wantShrink && !wdlOnly && PositionRank::storage_bytes(dep->count) * streams < remainingBytes) {
+        LzdtFileMeta meta;
+        bool ok = read_lzdt_meta(lzdtmPath, meta) && meta.mirrorCount == streams;
+        for (unsigned s = 0; s < streams && ok; ++s) {
+            const auto& sm = meta.stream[s];
+            ok = (!sm.active || (sm.numBlocks && !(sm.blockBytes & 1u) &&
+                uint64_t(sm.numBlocks - 1) * sm.blockBytes + sm.tailRem == 2 * dep->count))
+                && dep->sparseRank[s].allocate(dep->count);
+        }
+        auto read_words = [&](auto&& consume) {
+            bool bounded = true;
+            const bool decoded = read_lzdt_stream(lzdtmPath, threads,
+                [&](unsigned s, uint32_t block, const uint8_t* raw, size_t len) {
+                    if (!bounded || s >= streams) { bounded = false; return; }
+                    const uint64_t base = uint64_t(block) * meta.stream[s].blockBytes / 2;
+                    if ((len & 1) || base > dep->count || len / 2 > dep->count - base) {
+                        bounded = false;
+                        return;
+                    }
+                    for (size_t i = 0; i < len / 2; ++i) {
+                        const uint16_t word = uint16_t(raw[2 * i] | (uint16_t(raw[2 * i + 1]) << 8));
+                        if (word) consume(s, base + i, word);
+                    }
+                });
+            return decoded && bounded;
+        };
+        if (ok && read_words([&](unsigned s, uint64_t i, uint16_t) { dep->sparseRank[s].include(i); })) {
+            dep->sparse = true;
+            uint64_t sparseBytes = 0;
+            for (unsigned s = 0; s < streams; ++s) {
+                dep->sparseRank[s].finalize();
+                sparseBytes += dep->sparseRank[s].bytes() + sizeof(uint16_t) * dep->sparseRank[s].size();
+            }
+            bool fits = sparseBytes < bytes && sparseBytes <= remainingBytes;
+            for (unsigned s = 0; s < streams && fits; ++s)
+                fits = dep->ram[s].allocate(size_t(dep->sparseRank[s].size()), false, threads);
+            size_t cursor[2] = {};
+            if (fits && read_words([&](unsigned s, uint64_t i, uint16_t word) {
+                    if (cursor[s] < dep->ram[s].size() && dep->sparseRank[s].slot(i) == cursor[s])
+                        dep->ram[s][cursor[s]++] = word;
+                    else fits = false;
+                }) && fits && cursor[0] == dep->ram[0].size() && cursor[1] == dep->ram[1].size()) {
+                dep->inRam = true;
+                ramUsedBytes_ += dep->ram_bytes();
+                tables_[key] = std::move(dep);
+                return true;
+            }
+        }
+        dep->sparse = false;
+        for (auto& rank : dep->sparseRank) rank.reset();
+        for (auto& plane : dep->ram) plane.reset();
     }
     ensure_ram_headroom(bytes, key, threads);
 

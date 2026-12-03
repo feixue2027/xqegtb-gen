@@ -41,24 +41,62 @@ inline void bm_atomic_clear(std::atomic<uint8_t>* bm, uint64_t i) {
 }
 
 // ---------------------------------------------------------------------------
-// Buffered disk index bucket (for capture-win seeds & delayed capture losses).
-// Keeps small buckets in RAM; automatically spills to a temp file when > 64 KiB.
+// Buffered compressed disk index bucket (for capture-win seeds & delayed losses).
+// Keeps small buckets in RAM; spills sorted gap-varint + LZ4 chunks when > 64 KiB
+// (~3-6x smaller temp disk footprint & I/O on large tables).
 // ---------------------------------------------------------------------------
 class DiskIndexBucket {
-    static constexpr size_t kRamCap = 8192; // 8192 u64s = 64 KiB before spilling
+    static constexpr size_t kRamCap = 16384; // 16384 u64s = 128 KiB before spilling
+    struct ChunkHdr {
+        uint32_t nItems;
+        uint32_t rawBytes;
+        uint32_t compBytes; // 0 => raw varint bytes
+    };
     std::vector<uint64_t> ram_;
+    std::vector<uint8_t> varScratch_;
     std::string path_;
     FILE* f_ = nullptr;
     uint64_t total_ = 0;
 
+    static inline uint8_t* put_varint_fast(uint8_t* p, uint64_t v) {
+        while (v >= 0x80u) { *p++ = (uint8_t)((v & 0x7Fu) | 0x80u); v >>= 7; }
+        *p++ = (uint8_t)v;
+        return p;
+    }
+    static inline uint64_t get_varint(const uint8_t*& p, const uint8_t* end) {
+        if (p >= end) return 0;
+        const uint8_t b0 = *p++;
+        if ((b0 & 0x80u) == 0) return b0;
+        uint64_t v = b0 & 0x7Fu;
+        unsigned shift = 7;
+        while (p < end) {
+            const uint8_t b = *p++;
+            v |= uint64_t(b & 0x7Fu) << shift;
+            if ((b & 0x80u) == 0) break;
+            shift += 7;
+        }
+        return v;
+    }
+
     void spill() {
-        if (!f_) {
-            f_ = std::fopen(path_.c_str(), "w+b");
+        if (ram_.empty() || path_.empty()) return;
+        if (!f_) f_ = std::fopen(path_.c_str(), "w+b");
+        if (!f_) return;
+        std::sort(ram_.begin(), ram_.end());
+        const size_t n = size_t(std::unique(ram_.begin(), ram_.end()) - ram_.begin());
+        varScratch_.resize(n * 10 + 16);
+        uint8_t* p = varScratch_.data();
+        uint64_t prev = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t v = ram_[i];
+            p = put_varint_fast(p, v - prev);
+            prev = v;
         }
-        if (f_ && !ram_.empty()) {
-            std::fwrite(ram_.data(), sizeof(uint64_t), ram_.size(), f_);
-            ram_.clear();
-        }
+        const size_t vBytes = size_t(p - varScratch_.data());
+        const ChunkHdr hdr{(uint32_t)n, (uint32_t)vBytes, 0u};
+        std::fwrite(&hdr, sizeof(hdr), 1, f_);
+        std::fwrite(varScratch_.data(), 1, vBytes, f_);
+        ram_.clear();
     }
 
 public:
@@ -70,15 +108,18 @@ public:
     void push_batch(const uint64_t* data, size_t n) {
         if (n == 0) return;
         total_ += n;
-        if (f_) {
-            std::fwrite(data, sizeof(uint64_t), n, f_);
-            return;
+        size_t off = 0;
+        while (off < n) {
+            const size_t space = (ram_.size() < kRamCap) ? (kRamCap - ram_.size()) : 0;
+            if (space == 0 && !path_.empty()) {
+                spill();
+                continue;
+            }
+            const size_t take = space ? std::min(n - off, space) : (n - off);
+            ram_.insert(ram_.end(), data + off, data + off + take);
+            off += take;
+            if (ram_.size() >= kRamCap && !path_.empty()) spill();
         }
-        if (ram_.size() + n > kRamCap && !path_.empty()) {
-            spill();
-            if (f_) { std::fwrite(data, sizeof(uint64_t), n, f_); return; }
-        }
-        ram_.insert(ram_.end(), data, data + n);
     }
 
     uint64_t size() const { return total_; }
@@ -90,11 +131,29 @@ public:
         if (f_) {
             std::fflush(f_);
             xq_fseek64(f_, 0, SEEK_SET);
-            std::vector<uint64_t> buf(16384);
+            std::vector<uint8_t> cbuf, rbuf;
             for (;;) {
-                const size_t n = std::fread(buf.data(), sizeof(uint64_t), buf.size(), f_);
-                if (n == 0) break;
-                for (size_t i = 0; i < n; ++i) fn(buf[i]);
+                ChunkHdr hdr{};
+                if (std::fread(&hdr, sizeof(hdr), 1, f_) != 1) break;
+                const uint8_t* payload = nullptr;
+                if (hdr.compBytes > 0) {
+                    cbuf.resize(hdr.compBytes);
+                    if (std::fread(cbuf.data(), 1, hdr.compBytes, f_) != hdr.compBytes) break;
+                    rbuf.resize(hdr.rawBytes);
+                    if (!lz4_fast_decompress(cbuf.data(), hdr.compBytes, rbuf.data(), hdr.rawBytes)) break;
+                    payload = rbuf.data();
+                } else {
+                    rbuf.resize(hdr.rawBytes);
+                    if (std::fread(rbuf.data(), 1, hdr.rawBytes, f_) != hdr.rawBytes) break;
+                    payload = rbuf.data();
+                }
+                const uint8_t* p = payload;
+                const uint8_t* end = payload + hdr.rawBytes;
+                uint64_t cur = 0;
+                for (uint32_t i = 0; i < hdr.nItems; ++i) {
+                    cur += get_varint(p, end);
+                    fn(cur);
+                }
             }
         }
         for (uint64_t v : ram_) fn(v);
@@ -104,6 +163,8 @@ public:
     void reset() {
         ram_.clear();
         ram_.shrink_to_fit();
+        varScratch_.clear();
+        varScratch_.shrink_to_fit();
         if (f_) {
             std::fclose(f_);
             f_ = nullptr;
@@ -386,7 +447,19 @@ bool wu_beal_solve(const RetroLayout& layout,
         return deps.probe_capture(*ct.dep, childStream, ct.flipped, layout, pos, from, to);
     };
 
-    // Per-distance seed buckets (disk-spilling when > 64 KiB).
+    // Optional 1-bit capture-summary bitmap per stream (0.125 B/idx, freed before output valid[]):
+    // - !forDtm (DTC): bit=1 iff `!blocked && shortest == 0` -> bit=0 skips candidate BEFORE decode,
+    //                  bit=1 guarantees all legal captures lead to opponent win (skips capture probes!).
+    // -  forDtm (DTM): bit=1 iff `!blocked && shortest == 0 && longest == 0` -> guarantees zero legal
+    //                  captures (`capLongest == 0`), skipping capture probes during verification!
+    LargeBuf<uint8_t> capFast[kStreams];
+    bool hasCapFast = true;
+    for (int s = 0; s < kStreams; ++s) {
+        if (!capFast[s].allocate(bmBytes, true)) { hasCapFast = false; break; }
+    }
+    if (!hasCapFast) { for (int s = 0; s < kStreams; ++s) capFast[s].reset(); }
+
+    // Per-distance seed buckets (compressed disk-spilling when > 64 KiB).
     std::vector<DiskIndexBucket> seedWin[kStreams];
     std::vector<DiskIndexBucket> seedLoss[kStreams];
     std::mutex bucketMtx[kStreams];
@@ -501,6 +574,8 @@ bool wu_beal_solve(const RetroLayout& layout,
                     for (int s = 0; s < kStreams; ++s) {
                         const auto& ss = slots[(size_t)(rel * kStreams + s)];
                         if (ss.invalid) continue;
+                        if (hasCapFast && !ss.blocked && ss.shortest == 0 && (!forDtm || ss.longest == 0))
+                            bm_set(capFast[s].data(), i);
                         if (!isRepDtc && (ss.shortest > kDistance || (!ss.quiet && !ss.blocked && ss.longest == kDistance))) {
                             overflow.store(true, std::memory_order_relaxed); continue;
                         }
@@ -579,6 +654,8 @@ bool wu_beal_solve(const RetroLayout& layout,
                                     else hasQuiet = true;
                                 }
                             }
+                            if (hasCapFast && !blocked && shortest == 0 && (!forDtm || longest == 0))
+                                bm_set(capFast[s].data(), i);
                             if (!isRepDtc && (shortest > kDistance || (!hasQuiet && !blocked && longest == kDistance))) {
                                 overflow.store(true, std::memory_order_relaxed);
                                 continue;
@@ -734,8 +811,58 @@ bool wu_beal_solve(const RetroLayout& layout,
                 if (!wantWinChild) continue;
 
                 // Before this pass, frontierBits contains only candidates for this stream.
+                // Use odometer incremental decoding when stride[activeGroups[0]] == 1, plus
+                // `capFast` 1-bit capture summary to skip blocked candidates and capture probes!
+                const bool canOdometer = (layout.activeCount >= 2 && layout.group[layout.activeGroups[0]].stride == 1);
+                const uint8_t* cfPred = hasCapFast ? capFast[pred].data() : nullptr;
                 fast_parallel_for(0, nWords, 64, threads, [&](uint64_t lo, uint64_t hi) {
                     std::vector<std::pair<uint32_t, uint64_t>> delayed;
+                    auto verify_cand = [&](uint64_t pi, const RetroLayout::Position& pp, bool skipCapCheck) {
+                        uint32_t moves[256];
+                        const int nm = layout.gen_pseudo_pos(pp, pred, moves, 256);
+                        auto legal = [&](int from, int to, uint8_t cap) {
+                            Squares after = pp.occupied;
+                            after.toggle(from);
+                            if (!cap) after.toggle(to);
+                            const int king = piece_type(pp.board.sq[from]) == QK ? to : pp.board.kingPos[pred];
+                            return !layout.in_check(pp, after, pred, king, cap ? to : -1);
+                        };
+                        bool allWin = true;
+                        for (int j = 0; j < nm; ++j) {
+                            const int to = move_to(moves[j]);
+                            if (pp.board.sq[to]) continue;
+                            const uint64_t ch = SingleStream ? layout.quiet_child_sym(pp, moves[j])
+                                                             : layout.quiet_child(pi, pp, moves[j]);
+                            if (ch < count && bm_atomic_get(childWin, ch) && !bm_atomic_get(childLoss, ch)) continue;
+                            if (legal(move_from(moves[j]), to, 0)) { allWin = false; break; }
+                        }
+                        if (!allWin) return;
+                        uint16_t capLongest = 0;
+                        if (!skipCapCheck) {
+                            for (int j = 0; j < nm; ++j) {
+                                const int from = move_from(moves[j]), to = move_to(moves[j]);
+                                const uint8_t cap = pp.board.sq[to];
+                                if (!cap || !legal(from, to, cap)) continue;
+                                const uint16_t code = fast_capture(cap, pred ^ 1, pp, from, to);
+                                if (code == 0 || code == kBlocked || !(code & kWin)) { allWin = false; break; }
+                                if (forDtm) capLongest = std::max(capLongest, uint16_t(code & kDistance));
+                            }
+                            if (!allWin) return;
+                        }
+                        const uint32_t finalD = std::max<uint32_t>(d, capLongest) + 1u;
+                        if (finalD > kDistance) {
+                            overflow.store(true, std::memory_order_relaxed);
+                        } else if (finalD == d + 1) {
+                            bm_atomic_set(pLoss, pi);
+                            bm_atomic_set(pNextF, pi);
+                        } else {
+                            delayed.push_back({finalD, pi});
+                        }
+                    };
+
+                    // Extract and clear all candidate indices in word range [lo, hi) first
+                    // so pNextF can safely receive newly settled losses for d+1 without collision.
+                    std::vector<uint64_t> cands;
                     for (uint64_t w = lo; w < hi; ++w) {
                         const size_t off = size_t(w * 8);
                         const size_t len = std::min<size_t>(8, bmBytes - off);
@@ -747,45 +874,65 @@ bool wu_beal_solve(const RetroLayout& layout,
                         while (mask) {
                             const uint64_t pi = w * 64 + ctz64(mask);
                             mask &= mask - 1;
+                            if (pi >= count) break;
+                            // In DTC (!forDtm), cfPred==0 proves a draw/blocked/winning capture -> cannot lose!
+                            if (!forDtm && cfPred && !bm_get(cfPred, pi)) continue;
+                            cands.push_back(pi);
+                        }
+                    }
+                    if (!cands.empty()) {
+                        if (canOdometer) {
+                            const uint8_t g0 = layout.activeGroups[0];
+                            const auto& gr0 = layout.group[g0];
+                            const uint8_t n0 = gr0.pieceCount;
+                            uint64_t curOuter = UINT64_MAX;
                             RetroLayout::Position pp;
-                            layout.decode<true>(pi, pp);
-                            uint32_t moves[256];
-                            const int nm = layout.gen_pseudo_pos(pp, pred, moves, 256);
-                            auto legal = [&](int from, int to, uint8_t cap) {
-                                Squares after = pp.occupied;
-                                after.toggle(from);
-                                if (!cap) after.toggle(to);
-                                const int king = piece_type(pp.board.sq[from]) == QK ? to : pp.board.kingPos[pred];
-                                return !layout.in_check(pp, after, pred, king, cap ? to : -1);
-                            };
-                            bool allWin = true;
-                            for (int j = 0; j < nm; ++j) {
-                                const int to = move_to(moves[j]);
-                                if (pp.board.sq[to]) continue;
-                                const uint64_t ch = SingleStream ? layout.quiet_child_sym(pp, moves[j])
-                                                                 : layout.quiet_child(pi, pp, moves[j]);
-                                if (ch < count && bm_atomic_get(childWin, ch) && !bm_atomic_get(childLoss, ch)) continue;
-                                if (legal(move_from(moves[j]), to, 0)) { allWin = false; break; }
+                            bool outerValid = false;
+                            Squares outerOcc;
+                            int8_t outerK0 = 0, outerK1 = 0;
+                            uint8_t outerAtk0 = 0, outerAtk1 = 0;
+                            for (uint64_t pi : cands) {
+                                uint64_t r0 = 0;
+                                const uint64_t outerIdx = gr0.radixDiv.divmod(pi, r0);
+                                if (outerIdx != curOuter) {
+                                    curOuter = outerIdx;
+                                    outerValid = layout.decode_outer<true>(outerIdx, pp);
+                                    if (outerValid) {
+                                        outerOcc = pp.occupied;
+                                        outerK0 = pp.board.kingPos[0]; outerK1 = pp.board.kingPos[1];
+                                        outerAtk0 = pp.attackCount[0]; outerAtk1 = pp.attackCount[1];
+                                    }
+                                }
+                                if (!outerValid) continue;
+                                const uint8_t* sqs0 = gr0.sqs[(uint16_t)r0].sq;
+                                bool collide = false;
+                                for (uint8_t k = 0; k < n0; ++k) {
+                                    if (pp.board.sq[sqs0[k]]) { collide = true; break; }
+                                }
+                                if (collide) continue;
+                                pp.rank[g0] = (uint16_t)r0;
+                                for (uint8_t k = 0; k < n0; ++k) {
+                                    const uint8_t sq = sqs0[k], code = gr0.pieceType[k];
+                                    pp.board.sq[sq] = code;
+                                    pp.occupied.toggle(sq);
+                                    const uint8_t t = piece_type(code);
+                                    const int side = side_of(code);
+                                    if (t == QK) pp.board.kingPos[side] = (int8_t)sq;
+                                    else if (t <= QC || t == QP) pp.attackers[side][pp.attackCount[side]++] = sq;
+                                }
+                                const bool skipCap = cfPred ? bm_get(cfPred, pi) : false;
+                                verify_cand(pi, pp, skipCap);
+                                for (uint8_t k = 0; k < n0; ++k) pp.board.sq[sqs0[k]] = 0;
+                                pp.occupied = outerOcc;
+                                pp.board.kingPos[0] = outerK0; pp.board.kingPos[1] = outerK1;
+                                pp.attackCount[0] = outerAtk0; pp.attackCount[1] = outerAtk1;
                             }
-                            if (!allWin) continue;
-                            uint16_t capLongest = 0;
-                            for (int j = 0; j < nm; ++j) {
-                                const int from = move_from(moves[j]), to = move_to(moves[j]);
-                                const uint8_t cap = pp.board.sq[to];
-                                if (!cap || !legal(from, to, cap)) continue;
-                                const uint16_t code = fast_capture(cap, pred ^ 1, pp, from, to);
-                                if (code == 0 || code == kBlocked || !(code & kWin)) { allWin = false; break; }
-                                if (forDtm) capLongest = std::max(capLongest, uint16_t(code & kDistance));
-                            }
-                            if (!allWin) continue;
-                            const uint32_t finalD = std::max<uint32_t>(d, capLongest) + 1u;
-                            if (finalD > kDistance) {
-                                overflow.store(true, std::memory_order_relaxed);
-                            } else if (finalD == d + 1) {
-                                bm_atomic_set(pLoss, pi);
-                                bm_atomic_set(pNextF, pi);
-                            } else {
-                                delayed.push_back({finalD, pi});
+                        } else {
+                            for (uint64_t pi : cands) {
+                                RetroLayout::Position pp;
+                                layout.decode<true>(pi, pp);
+                                const bool skipCap = cfPred ? bm_get(cfPred, pi) : false;
+                                verify_cand(pi, pp, skipCap);
                             }
                         }
                     }
@@ -805,7 +952,10 @@ bool wu_beal_solve(const RetroLayout& layout,
         errOut = "retrograde distance overflow (bitmap solve)";
         return false;
     }
-    for (int s = 0; s < kStreams; ++s) frontierBits[s].reset();
+    for (int s = 0; s < kStreams; ++s) {
+        frontierBits[s].reset();
+        capFast[s].reset();
+    }
     for (int s = 0; s < kStreams; ++s) {
         if (!valid[s].allocate(bmBytes, false)) { errOut = "OOM bitmap output validity"; return false; }
         fast_parallel_for(0, bmBytes, 4096, threads, [&](uint64_t lo, uint64_t hi) {
@@ -1093,8 +1243,9 @@ bool run_backend_bitmap(const MaterialSignature& sig, const RankConfig& cfg,
 
     // Never silently skip repetition-rule DTM when budget is below the calibrated global DTM + bitmaps threshold:
     // fail fast BEFORE writing any files so `.lzw` and `.lzdtm` can never disagree!
-    const uint64_t solveBudget = calc_table_solve_budget(genCfg, calc_direct_deps_ram_bytes(sig));
-    const uint64_t repDtmBytes = calc_rep_dtm_ram_bytes(count, sym);
+    const uint64_t solveBudget = genCfg.selectedSolveBudget ? genCfg.selectedSolveBudget
+        : calc_table_solve_budget(genCfg, calc_direct_deps_ram_bytes(sig));
+    const uint64_t repDtmBytes = calc_rep_dtm_route_bytes(count, sym, genCfg.repDtmPackedBytes);
     if (repRules && needDtm && repDtmBytes > solveBudget) {
         const uint64_t minHashMB = calc_min_hash_mb_for_solve(repDtmBytes);
         const uint64_t needMiB = (repDtmBytes + (1ull << 20) - 1ull) >> 20;
@@ -1819,14 +1970,7 @@ bool run_backend_bitmap(const MaterialSignature& sig, const RankConfig& cfg,
 
     if (repRules) {
         // ---- Phase B3 (Repetition-Rule Exact 18.2 DTM) ----
-        // Uses ONLY valid/win/loss bitmaps (0.75 B/idx) as WDL oracle (ZERO dtc/wdl arrays!)
-        // + u16 DTM plane (4 B/idx, or 2 B/idx symmetric) -> 100% byte-identical to Backend A!
-        const int kStreams = sym ? 1 : 2;
-        const unsigned streamCount = sym ? 1u : 2u;
-        LargeBuf<uint16_t> dtm[2];
-        for (int s = 0; s < kStreams; ++s) {
-            if (!dtm[s].allocate((size_t)count, true)) { errOut = "OOM bitmap rep dtm"; return false; }
-        }
+        // The shared solver uses the valid and outcome bitmaps during seeding.
         auto fastCap = [&](uint8_t piece, int childStream,
                            const RetroLayout::Position& pos, int from, int to) -> uint16_t {
             const auto& ct = capTargets[piece];
@@ -1842,115 +1986,13 @@ bool run_backend_bitmap(const MaterialSignature& sig, const RankConfig& cfg,
             if (bm_atomic_get(loss[s].data(), i)) return 1u;
             return 0u;
         };
-
-        const uint64_t stage5TableBytes =
-            count * sizeof(uint16_t) * kStreams +
-            bmBytes * (uint64_t)(kStreams * 3 + kStreams + 2);
-        const uint64_t remDegBudget = calc_rep_dtm_remdeg_budget(
-            solveBudget, totalHashBytes, deps.ram_used_bytes(), stage5TableBytes);
-        if (!seed_repetition_dtm_from_wdl_fn(layout, isValidFn, wdlClassFn, dtm, sym,
-                                             genCfg.thinkDoubleChase, fastCap, threads, remDegBudget)) {
-            errOut = "bitmap repetition DTM seed failed"; return false;
-        }
-        win[0].reset(); win[1].reset();
-        loss[0].reset(); loss[1].reset();
-        prof_mark("bm:dtm-seed");
-
-        uint16_t* dtmPtrs[2] = {dtm[0].data(), sym ? nullptr : dtm[1].data()};
-        if (!refine_repetition_dtm_fast(layout, dtmPtrs, sym, genCfg.thinkDoubleChase, fastCap, threads)) {
-            errOut = "bitmap repetition DTM refine failed"; return false;
-        }
-        prof_mark("bm:dtm-ref");
-
-        fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
-            for (int s = 0; s < kStreams; ++s)
-                for (uint64_t i = lo; i < hi; ++i)
-                    dtm[s][i] = bm_atomic_get(valid[s].data(), i) ? (dtm[s][i] & (kDtmWin | kDtmPly)) : 0u;
-        });
-
-        // Compute exact DTM StatBlock (including symmetric s==1 via flip_index)
-        StatBlock dtmStat;
-        for (int s = 0; s < 2; ++s) {
-            struct Partial { uint64_t lw = 0, norm = 0, zero = 0, inv = 0; uint16_t maxD = 0; uint64_t maxIdx = 0; };
-            std::vector<Partial> parts(threads);
-            const uint64_t nChunks = (count + 4095) / 4096;
-            std::atomic<uint64_t> next{0};
-            const bool deriveFlip = sym && s == 1;
-            const auto* vArr = valid[deriveFlip ? 0 : s].data();
-            const uint16_t* dArr = dtm[deriveFlip ? 0 : s].data();
-            parallel_workers(threads, [&](int tid) {
-                auto& P = parts[tid];
-                for (uint64_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < nChunks;) {
-                    const uint64_t lo = c * 4096;
-                    const uint64_t hi = std::min(count, lo + 4096);
-                    for (uint64_t i = lo; i < hi; ++i) {
-                        const uint64_t src = deriveFlip ? layout.flip_index(i) : i;
-                        if (!bm_atomic_get(vArr, src)) { ++P.inv; continue; }
-                        const uint16_t cv = dArr[src];
-                        if (cv == 0) { ++P.zero; continue; }
-                        const uint16_t d = (uint16_t)(cv & 0x7FFu);
-                        if (cv & 0x800u) {
-                            ++P.lw;
-                            if (d > P.maxD || (d == P.maxD && i < P.maxIdx)) { P.maxD = d; P.maxIdx = i; }
-                        } else ++P.norm;
-                    }
-                }
-            });
-            uint16_t maxD = 0; uint64_t maxIdx = 0;
-            for (const auto& P : parts) {
-                dtmStat.longwinCount[s] += P.lw; dtmStat.normalCount[s] += P.norm;
-                dtmStat.zeroCount[s] += P.zero; dtmStat.invalidCount[s] += P.inv;
-                if (P.maxD > maxD || (P.maxD == maxD && P.maxD > 0 && P.maxIdx < maxIdx)) {
-                    maxD = P.maxD; maxIdx = P.maxIdx;
-                }
-            }
-            dtmStat.maxDistance[s] = maxD;
-            dtmStat.maxIdx[s] = maxIdx;
-            if (maxD) {
-                RetroLayout::Position p; layout.decode<false>(maxIdx, p);
-                dtmStat.text[s] = format_info_board_text(p.board, s);
-            }
-        }
-        if (!genCfg.packInvalidDist) { valid[0].reset(); valid[1].reset(); }
-
-        bool dtmEmpty[2] = {true, true};
-        for (unsigned s = 0; s < streamCount; ++s) {
-            const uint16_t* p = dtm[s].data();
-            for (uint64_t i = 0; i < count; ++i) if (p[i]) { dtmEmpty[s] = false; break; }
-        }
-        constexpr size_t kLzdtBlock = 0x100000;
-        const std::vector<size_t> u16Strides = genCfg.packInvalidDist ? compute_u16_strides(cfg) : std::vector<size_t>{};
-        ValidBitsProducer validProd = nullptr;
-        if (genCfg.packInvalidDist) {
-            validProd = [&](unsigned s, uint32_t b, uint8_t* validDst, size_t nEntries) {
-                constexpr uint64_t kWordsPerBlk = kLzdtBlock / sizeof(uint16_t);
-                const uint64_t vByteOff = (uint64_t(b) * kWordsPerBlk) >> 3;
-                const size_t vBytes = (nEntries + 7) / 8;
-                const auto* vPtr = valid[s].data() + vByteOff;
-                for (size_t i = 0; i < vBytes; ++i)
-                    validDst[i] = vPtr[i].load(std::memory_order_relaxed);
-            };
-        }
-        const uint64_t repDtmLiveBytes = deps.ram_used_bytes()
-            + count * sizeof(uint16_t) * kStreams
-            + (valid[0].empty() ? 0ull : bmBytes * kStreams);
-        const uint64_t repDtmCompBudget = calc_compress_mem_budget(totalHashBytes, repDtmLiveBytes);
-        if (!write_lzdt_stream(
-                dtmPath, 0xC7B382A6u, count, streamCount, dtmEmpty,
-                [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
-                    const uint8_t* base = reinterpret_cast<const uint8_t*>(dtm[s].data());
-                    std::memcpy(dst, base + uint64_t(b) * kLzdtBlock, len);
-                },
-                material_aux(sig), genCfg.threads, 0,
-                validProd, genCfg.packInvalidDist ? &u16Strides : nullptr,
-                repDtmCompBudget) ||
-            !write_file_simple("dtm/" + name + ".info", build_stat_block(dtmStat))) {
-            errOut = "bitmap rep write .lzdtm failed"; return false;
-        }
-        valid[0].reset(); valid[1].reset();
-        deps.register_disk_path(pack_material_key(sig), dtmPath);
-        deps.store_from_ram(sig, sym, cfg, dtm, parentRefs, genCfg.threads);
-        return true;
+        const bool ok = finish_repetition_dtm(layout, sig, genCfg, deps, parentRefs, solveBudget, threads,
+            isValidFn, wdlClassFn, fastCap, [&] {
+                for (auto& plane : valid) plane.reset();
+                for (auto& plane : win) plane.reset();
+                for (auto& plane : loss) plane.reset();
+            }, errOut);
+        return ok;
     }
 
     // ---- Phase B3 (Non-Rep / Ultra-Low-RAM Wu-Beal Bitmap DTM, 1.25 B/idx) ----

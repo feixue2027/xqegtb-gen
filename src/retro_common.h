@@ -269,14 +269,14 @@ struct RetroLayout {
             gr.radixDiv.init(radix);
             for (int k = 0; k < n; ++k) gr.pieceType[k] = desc.pieceType[k];
 
-            if (buildMoves) {
-                gr.sqs.resize(tableRadix);
-                for (const Combo& c : desc.combos) {
-                    if (c.normalRank >= tableRadix) continue;
-                    for (size_t k = 0; k < c.squares.size() && k < 6; ++k)
-                        gr.sqs[c.normalRank].sq[k] = c.squares[k];
-                }
+            gr.sqs.resize(tableRadix);
+            for (const Combo& c : desc.combos) {
+                if (c.normalRank >= tableRadix) continue;
+                for (size_t k = 0; k < c.squares.size() && k < 6; ++k)
+                    gr.sqs[c.normalRank].sq[k] = c.squares[k];
+            }
 
+            if (buildMoves) {
                 gr.rows.resize(tableRadix);
                 gr.moves.assign(size_t(tableRadix) * n * 90, kNoRank);
                 for (uint32_t r = 0; r < tableRadix; ++r) {

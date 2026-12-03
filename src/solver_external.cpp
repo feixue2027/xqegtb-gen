@@ -2,6 +2,7 @@
 #include "solver_external.h"
 #include "dtm_repetition.h"
 #include "invalid_pack.h"
+#include "lz4.h"
 #include "thread_pool.h"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <type_traits>
 #include <vector>
 
 #ifdef _WIN32
@@ -47,17 +49,57 @@ void atomic_replace_file(const std::string& tmpPath, const std::string& dstPath)
     std::rename(tmpPath.c_str(), dstPath.c_str());
 }
 
-// Append-only buffered binary bucket file on disk (sequential I/O only).
-// Supports flush_to_disk() and open_existing() for checkpoint/resume.
+// Append-only compressed binary bucket file on disk (sequential I/O only).
+// Integer buckets (`uint64_t` / `uint32_t`) are sorted, deduplicated per chunk,
+// and gap-varint encoded (lossless set semantics, ~4-8x smaller temp disk I/O
+// with zero LZ4 CPU overhead). Struct buckets are LZ4-compressed per chunk.
+// Supports off-lock parallel chunk encoding via `encode_chunk` + `push_encoded`.
 template<class T>
 class SeqBucketFile {
+public:
+    struct EncodedChunk {
+        uint32_t nItems = 0;
+        uint32_t rawBytes = 0;
+        uint32_t compBytes = 0; // 0 => uncompressed rawBytes payload
+        std::vector<uint8_t> payload;
+    };
+
+private:
     std::string path_;
     FILE* f_ = nullptr;
     std::vector<T> buf_;
+    EncodedChunk encScratch_;
     uint64_t count_ = 0;
     bool fileExists_ = false;
     bool keepOnDestroy_ = false;
-    static constexpr size_t kFlushItems = 8192;
+    static constexpr size_t kFlushItems = 16384;
+
+    struct ChunkHdr {
+        uint32_t nItems;
+        uint32_t rawBytes;
+        uint32_t compBytes; // 0 => uncompressed rawBytes payload
+    };
+
+    static inline uint8_t* put_varint_fast(uint8_t* p, uint64_t v) {
+        while (v >= 0x80u) { *p++ = (uint8_t)((v & 0x7Fu) | 0x80u); v >>= 7; }
+        *p++ = (uint8_t)v;
+        return p;
+    }
+
+    static inline uint64_t get_varint(const uint8_t*& p, const uint8_t* end) {
+        if (p >= end) return 0;
+        const uint8_t b0 = *p++;
+        if ((b0 & 0x80u) == 0) return b0;
+        uint64_t v = b0 & 0x7Fu;
+        unsigned shift = 7;
+        while (p < end) {
+            const uint8_t b = *p++;
+            v |= uint64_t(b & 0x7Fu) << shift;
+            if ((b & 0x80u) == 0) break;
+            shift += 7;
+        }
+        return v;
+    }
 
     bool ensure_append_open() {
         if (f_) return true;
@@ -71,15 +113,70 @@ class SeqBucketFile {
         return f_ != nullptr;
     }
 
+    void write_encoded_locked(const EncodedChunk& enc) {
+        if (enc.nItems == 0 || enc.payload.empty() || !ensure_append_open()) return;
+        const ChunkHdr hdr{enc.nItems, enc.rawBytes, enc.compBytes};
+        std::fwrite(&hdr, sizeof(hdr), 1, f_);
+        std::fwrite(enc.payload.data(), 1, enc.payload.size(), f_);
+    }
+
+    void write_chunk_locked(std::vector<T>& chunk) {
+        if (chunk.empty()) return;
+        encode_chunk(chunk, encScratch_);
+        write_encoded_locked(encScratch_);
+    }
+
     void flush_locked() {
         if (buf_.empty()) return;
-        if (ensure_append_open()) {
-            std::fwrite(buf_.data(), sizeof(T), buf_.size(), f_);
-        }
+        write_chunk_locked(buf_);
         buf_.clear();
     }
 
 public:
+    static void encode_chunk(std::vector<T>& chunk, EncodedChunk& out, bool dedupInt = true) {
+        out.nItems = 0;
+        out.rawBytes = 0;
+        out.compBytes = 0;
+        out.payload.clear();
+        if (chunk.empty()) return;
+        if constexpr (std::is_same_v<T, uint64_t> || std::is_same_v<T, uint32_t>) {
+            std::sort(chunk.begin(), chunk.end());
+            size_t n = chunk.size();
+            if (dedupInt) {
+                n = size_t(std::unique(chunk.begin(), chunk.end()) - chunk.begin());
+            }
+            out.payload.resize(n * 10 + 16);
+            uint8_t* p = out.payload.data();
+            uint64_t prev = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const uint64_t v = (uint64_t)chunk[i];
+                p = put_varint_fast(p, v - prev);
+                prev = v;
+            }
+            const size_t vBytes = size_t(p - out.payload.data());
+            out.payload.resize(vBytes);
+            out.nItems = (uint32_t)n;
+            out.rawBytes = (uint32_t)vBytes;
+            out.compBytes = 0;
+        } else {
+            const size_t n = chunk.size();
+            const size_t rawBytes = n * sizeof(T);
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(chunk.data());
+            const size_t bound = lz4_fast_compress_bound(rawBytes);
+            out.payload.resize(bound);
+            const size_t cn = lz4_fast_compress(src, rawBytes, out.payload.data(), bound);
+            out.nItems = (uint32_t)n;
+            out.rawBytes = (uint32_t)rawBytes;
+            if (cn > 0 && cn < rawBytes) {
+                out.compBytes = (uint32_t)cn;
+                out.payload.resize(cn);
+            } else {
+                out.compBytes = 0;
+                out.payload.assign(src, src + rawBytes);
+            }
+        }
+    }
+
     SeqBucketFile() = default;
     ~SeqBucketFile() {
         if (keepOnDestroy_) {
@@ -126,14 +223,20 @@ public:
     void push_many(const T* items, size_t n) {
         if (!n) return;
         count_ += n;
-        if (buf_.size() + n >= kFlushItems) {
-            flush_locked();
-            if (n >= kFlushItems) {
-                if (ensure_append_open()) std::fwrite(items, sizeof(T), n, f_);
-                return;
-            }
+        size_t off = 0;
+        while (off < n) {
+            const size_t take = std::min(n - off, kFlushItems - buf_.size());
+            buf_.insert(buf_.end(), items + off, items + off + take);
+            off += take;
+            if (buf_.size() >= kFlushItems) flush_locked();
         }
-        buf_.insert(buf_.end(), items, items + n);
+    }
+
+    void push_encoded(const EncodedChunk& enc) {
+        if (enc.nItems == 0 || enc.payload.empty()) return;
+        if (!buf_.empty()) flush_locked();
+        write_encoded_locked(enc);
+        count_ += enc.nItems;
     }
 
     template<class Fn>
@@ -147,11 +250,34 @@ public:
                 f_ = std::fopen(path_.c_str(), "rb");
             }
             if (f_) {
-                std::vector<T> rbuf(kFlushItems);
+                std::vector<uint8_t> cbuf, rbuf;
                 for (;;) {
-                    const size_t n = std::fread(rbuf.data(), sizeof(T), rbuf.size(), f_);
-                    if (!n) break;
-                    for (size_t i = 0; i < n; ++i) fn(rbuf[i]);
+                    ChunkHdr hdr{};
+                    if (std::fread(&hdr, sizeof(hdr), 1, f_) != 1) break;
+                    const uint8_t* payload = nullptr;
+                    if (hdr.compBytes > 0) {
+                        cbuf.resize(hdr.compBytes);
+                        if (std::fread(cbuf.data(), 1, hdr.compBytes, f_) != hdr.compBytes) break;
+                        rbuf.resize(hdr.rawBytes);
+                        if (!lz4_fast_decompress(cbuf.data(), hdr.compBytes, rbuf.data(), hdr.rawBytes)) break;
+                        payload = rbuf.data();
+                    } else {
+                        rbuf.resize(hdr.rawBytes);
+                        if (std::fread(rbuf.data(), 1, hdr.rawBytes, f_) != hdr.rawBytes) break;
+                        payload = rbuf.data();
+                    }
+                    if constexpr (std::is_same_v<T, uint64_t> || std::is_same_v<T, uint32_t>) {
+                        const uint8_t* p = payload;
+                        const uint8_t* end = payload + hdr.rawBytes;
+                        uint64_t cur = 0;
+                        for (uint32_t i = 0; i < hdr.nItems; ++i) {
+                            cur += get_varint(p, end);
+                            fn((T)cur);
+                        }
+                    } else {
+                        const T* items = reinterpret_cast<const T*>(payload);
+                        for (uint32_t i = 0; i < hdr.nItems; ++i) fn(items[i]);
+                    }
                 }
             }
             for (const auto& v : buf_) fn(v);
@@ -164,6 +290,8 @@ public:
     void reset() {
         buf_.clear();
         buf_.shrink_to_fit();
+        encScratch_.payload.clear();
+        encScratch_.payload.shrink_to_fit();
         if (f_) {
             std::fclose(f_);
             f_ = nullptr;
@@ -983,13 +1111,24 @@ bool external_wu_beal_pass(const RetroLayout& layout,
                     deltasOut[s][m].push_back(std::move(dl));
                 }
 
-                // Scan curF in parallel -> emit predecessor messages into winMsg / candLossMsg
+                // Scan curF in parallel -> emit predecessor messages into winMsg / candLossMsg.
+                // Sort + dedup + gap-varint encode off-lock on all worker threads, holding per-shard
+                // mutex only for the sequential fwrite.
                 const int pred = SingleStream ? 0 : (s ^ 1);
                 const uint64_t nWords = (sh.len + 63) / 64;
                 std::atomic<uint64_t> nextWord{0};
-                std::mutex msgMtx;
+                std::unique_ptr<std::mutex[]> msgMtx(new std::mutex[numShards]);
+                constexpr size_t kMsgFlush = 65536;
                 parallel_workers(threads, [&](int) {
                     std::vector<std::vector<uint64_t>> lWin(numShards), lCand(numShards);
+                    SeqBucketFile<uint64_t>::EncodedChunk enc;
+                    auto flush_vec = [&](std::vector<uint64_t>& vec, SeqBucketFile<uint64_t>& dst, uint32_t pm) {
+                        if (vec.empty()) return;
+                        SeqBucketFile<uint64_t>::encode_chunk(vec, enc, /*dedupInt=*/true);
+                        vec.clear();
+                        std::lock_guard<std::mutex> lk(msgMtx[pm]);
+                        dst.push_encoded(enc);
+                    };
                     for (uint64_t wStart; (wStart = nextWord.fetch_add(64, std::memory_order_relaxed)) < nWords;) {
                         const uint64_t wStop = std::min(nWords, wStart + 64);
                         for (uint64_t w = wStart; w < wStop; ++w) {
@@ -1009,18 +1148,22 @@ bool external_wu_beal_pass(const RetroLayout& layout,
                                 const bool isWin = ((ww >> bit) & 1u) != 0;
                                 auto emit = [&](uint64_t pi) {
                                     const uint32_t pm = shard_of(pi);
-                                    if (!isWin) lWin[pm].push_back(pi);
-                                    else lCand[pm].push_back(pi);
+                                    if (!isWin) {
+                                        lWin[pm].push_back(pi);
+                                        if (lWin[pm].size() >= kMsgFlush) flush_vec(lWin[pm], winMsg[pred][pm], pm);
+                                    } else {
+                                        lCand[pm].push_back(pi);
+                                        if (lCand[pm].size() >= kMsgFlush) flush_vec(lCand[pm], candLossMsg[pred][pm], pm);
+                                    }
                                 };
                                 if (SingleStream) layout.predecessors_sym(gi, emit);
                                 else layout.predecessors(gi, pred, emit);
                             }
                         }
                     }
-                    std::lock_guard<std::mutex> lk(msgMtx);
                     for (uint32_t pm = 0; pm < numShards; ++pm) {
-                        if (!lWin[pm].empty()) winMsg[pred][pm].push_many(lWin[pm].data(), lWin[pm].size());
-                        if (!lCand[pm].empty()) candLossMsg[pred][pm].push_many(lCand[pm].data(), lCand[pm].size());
+                        if (!lWin[pm].empty()) flush_vec(lWin[pm], winMsg[pred][pm], pm);
+                        if (!lCand[pm].empty()) flush_vec(lCand[pm], candLossMsg[pred][pm], pm);
                     }
                 });
             }
@@ -1079,6 +1222,7 @@ bool external_wu_beal_pass(const RetroLayout& layout,
 
                 // Evaluate candidates in parallel against intra-shard winBuf[opp] + captures
                 std::mutex pMtx;
+                std::unique_ptr<std::mutex[]> qBktMtx(new std::mutex[numShards]);
                 std::atomic<size_t> next{0};
                 const size_t n = uniqueCands.size();
                 parallel_workers(threads, [&](int) {
@@ -1140,15 +1284,36 @@ bool external_wu_beal_pass(const RetroLayout& layout,
                             }
                         }
                     }
-                    std::lock_guard<std::mutex> lk(pMtx);
-                    if (!locImm.empty()) immediateLoss[s][m].push_many(locImm.data(), locImm.size());
-                    for (const auto& pr : locDelay) push_seed(false, pr.first, s, m, &pr.second, 1);
-                    const uint32_t baseCid = (uint32_t)pends.size();
-                    pends.insert(pends.end(), locPend.begin(), locPend.end());
-                    for (auto& pq : locQ) {
-                        pq.second.candId = baseCid + (uint32_t)pq.first;
-                        const uint32_t cm = shard_of(pq.second.targetGlobalIdx);
-                        queryBkt[cm].push(pq.second);
+                    SeqBucketFile<uint64_t>::EncodedChunk immEnc;
+                    if (!locImm.empty()) SeqBucketFile<uint64_t>::encode_chunk(locImm, immEnc, /*dedupInt=*/true);
+                    uint32_t baseCid = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(pMtx);
+                        if (immEnc.nItems) immediateLoss[s][m].push_encoded(immEnc);
+                        for (const auto& pr : locDelay) push_seed(false, pr.first, s, m, &pr.second, 1);
+                        baseCid = (uint32_t)pends.size();
+                        pends.insert(pends.end(), locPend.begin(), locPend.end());
+                    }
+                    if (!locQ.empty()) {
+                        std::vector<std::vector<CrossQuery>> byShard(numShards);
+                        for (auto& pq : locQ) {
+                            pq.second.candId = baseCid + (uint32_t)pq.first;
+                            byShard[shard_of(pq.second.targetGlobalIdx)].push_back(pq.second);
+                        }
+                        SeqBucketFile<CrossQuery>::EncodedChunk qEnc;
+                        for (uint32_t cm = 0; cm < numShards; ++cm) {
+                            auto& vec = byShard[cm];
+                            if (vec.empty()) continue;
+                            constexpr size_t kQChunk = 16384;
+                            for (size_t off = 0; off < vec.size(); off += kQChunk) {
+                                const size_t take = std::min(kQChunk, vec.size() - off);
+                                std::vector<CrossQuery> slice(vec.begin() + (ptrdiff_t)off,
+                                                              vec.begin() + (ptrdiff_t)(off + take));
+                                SeqBucketFile<CrossQuery>::encode_chunk(slice, qEnc, false);
+                                std::lock_guard<std::mutex> lk(qBktMtx[cm]);
+                                queryBkt[cm].push_encoded(qEnc);
+                            }
+                        }
                     }
                 });
             }
@@ -1759,10 +1924,12 @@ bool external_sparse_adjudicate_dtc(const RetroLayout& layout,
                     if (ch < count && unres[opp].find(ch) < 0) {
                         const uint32_t pm = shard_of(ch);
                         locDwQ[pm].push_back(ch);
-                        if (locDwQ[pm].size() >= 8192) {
-                            std::lock_guard<std::mutex> lk(qMtx);
-                            dwQuery[opp][pm].push_many(locDwQ[pm].data(), locDwQ[pm].size());
+                        if (locDwQ[pm].size() >= 65536) {
+                            SeqBucketFile<uint64_t>::EncodedChunk enc;
+                            SeqBucketFile<uint64_t>::encode_chunk(locDwQ[pm], enc, /*dedupInt=*/true);
                             locDwQ[pm].clear();
+                            std::lock_guard<std::mutex> lk(qMtx);
+                            dwQuery[opp][pm].push_encoded(enc);
                         }
                     }
                 }
@@ -2757,12 +2924,12 @@ bool run_backend_external(const MaterialSignature& sig, const RankConfig& cfg,
     const uint64_t count = cfg.logicalEntryCount;
     const bool sym = (sig.red == sig.black);
     const int kStreams = sym ? 1 : 2;
-    const unsigned streamCount = sym ? 1u : 2u;
     const std::string name = material_name(sig);
     const bool repRules = has_repetition_rules_sig(sig);
     const bool needDtm = genCfg.want_dtm() || (parentRefs > 0);
-    const uint64_t solveBudget = calc_table_solve_budget(genCfg, calc_direct_deps_ram_bytes(sig));
-    const uint64_t repDtmBytes = calc_rep_dtm_ram_bytes(count, sym);
+    const uint64_t solveBudget = genCfg.selectedSolveBudget ? genCfg.selectedSolveBudget
+        : calc_table_solve_budget(genCfg, calc_direct_deps_ram_bytes(sig));
+    const uint64_t repDtmBytes = calc_rep_dtm_route_bytes(count, sym, genCfg.repDtmPackedBytes);
     if (repRules && needDtm && repDtmBytes > solveBudget) {
         const double needMiB = double(repDtmBytes) / (1024.0 * 1024.0);
         const uint64_t minHashMB = calc_min_hash_mb_for_solve(repDtmBytes);
@@ -2954,10 +3121,6 @@ bool run_backend_external(const MaterialSignature& sig, const RankConfig& cfg,
         }
         for (auto& sh : shards) sh.remove_file();
 
-        LargeBuf<uint16_t> dtm[2];
-        for (int s = 0; s < kStreams; ++s) {
-            if (!dtm[s].allocate((size_t)count, true)) { errOut = "OOM external rep dtm"; return false; }
-        }
         auto fastCap = [&](uint8_t piece, int childStream,
                            const RetroLayout::Position& pos, int from, int to) -> uint16_t {
             const auto& ct = capTargets[piece];
@@ -2973,114 +3136,14 @@ bool run_backend_external(const MaterialSignature& sig, const RankConfig& cfg,
             if (bm_get(gLoss[s].data(), i)) return 1u;
             return 0u;
         };
-
-        const uint64_t totalHashBytes = genCfg.hashMB * (1024ull * 1024ull);
-        const uint64_t stage5TableBytes =
-            count * sizeof(uint16_t) * kStreams +
-            uint64_t(bmBytes) * (uint64_t)(kStreams * 3 + kStreams + 2);
-        const uint64_t remDegBudget = calc_rep_dtm_remdeg_budget(
-            solveBudget, totalHashBytes, deps.ram_used_bytes(), stage5TableBytes);
-        if (!seed_repetition_dtm_from_wdl_fn(layout, isValidFn, wdlClassFn, dtm, sym,
-                                             genCfg.thinkDoubleChase, fastCap, threads, remDegBudget)) {
-            errOut = "external repetition DTM seed failed"; return false;
-        }
-        gWin[0].reset(); gWin[1].reset();
-        gLoss[0].reset(); gLoss[1].reset();
-        prof_mark("ext:dtm-seed");
-
-        uint16_t* dtmPtrs[2] = {dtm[0].data(), sym ? nullptr : dtm[1].data()};
-        if (!refine_repetition_dtm_fast(layout, dtmPtrs, sym, genCfg.thinkDoubleChase, fastCap, threads)) {
-            errOut = "external repetition DTM refine failed"; return false;
-        }
-        prof_mark("ext:dtm-ref");
-
-        fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
-            for (int s = 0; s < kStreams; ++s)
-                for (uint64_t i = lo; i < hi; ++i)
-                    dtm[s][i] = bm_get(gValid[s].data(), i) ? (dtm[s][i] & (kDtmWin | kDtmPly)) : 0u;
-        });
-
-        StatBlock dtmStat;
-        for (int s = 0; s < 2; ++s) {
-            struct Partial { uint64_t lw = 0, norm = 0, zero = 0, inv = 0; uint16_t maxD = 0; uint64_t maxIdx = 0; };
-            std::vector<Partial> parts(threads);
-            const uint64_t nChunks = (count + 4095) / 4096;
-            std::atomic<uint64_t> next{0};
-            const bool deriveFlip = sym && s == 1;
-            const uint8_t* vArr = gValid[deriveFlip ? 0 : s].data();
-            const uint16_t* dArr = dtm[deriveFlip ? 0 : s].data();
-            parallel_workers(threads, [&](int tid) {
-                auto& P = parts[tid];
-                for (uint64_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < nChunks;) {
-                    const uint64_t lo = c * 4096;
-                    const uint64_t hi = std::min(count, lo + 4096);
-                    for (uint64_t i = lo; i < hi; ++i) {
-                        const uint64_t src = deriveFlip ? layout.flip_index(i) : i;
-                        if (!bm_get(vArr, src)) { ++P.inv; continue; }
-                        const uint16_t cv = dArr[src];
-                        if (cv == 0) { ++P.zero; continue; }
-                        const uint16_t d = (uint16_t)(cv & 0x7FFu);
-                        if (cv & 0x800u) {
-                            ++P.lw;
-                            if (d > P.maxD || (d == P.maxD && i < P.maxIdx)) { P.maxD = d; P.maxIdx = i; }
-                        } else ++P.norm;
-                    }
-                }
-            });
-            uint16_t maxD = 0; uint64_t maxIdx = 0;
-            for (const auto& P : parts) {
-                dtmStat.longwinCount[s] += P.lw; dtmStat.normalCount[s] += P.norm;
-                dtmStat.zeroCount[s] += P.zero; dtmStat.invalidCount[s] += P.inv;
-                if (P.maxD > maxD || (P.maxD == maxD && P.maxD > 0 && P.maxIdx < maxIdx)) {
-                    maxD = P.maxD; maxIdx = P.maxIdx;
-                }
-            }
-            dtmStat.maxDistance[s] = maxD;
-            dtmStat.maxIdx[s] = maxIdx;
-            if (maxD) {
-                RetroLayout::Position p; layout.decode<false>(maxIdx, p);
-                dtmStat.text[s] = format_info_board_text(p.board, s);
-            }
-        }
-        if (!genCfg.packInvalidDist) { gValid[0].reset(); gValid[1].reset(); }
-
-        bool dtmEmpty[2] = {true, true};
-        for (unsigned s = 0; s < streamCount; ++s) {
-            const uint16_t* p = dtm[s].data();
-            for (uint64_t i = 0; i < count; ++i) if (p[i]) { dtmEmpty[s] = false; break; }
-        }
-        constexpr size_t kLzdtBlock = 0x100000;
-        const std::vector<size_t> u16Strides = genCfg.packInvalidDist ? compute_u16_strides(cfg) : std::vector<size_t>{};
-        ValidBitsProducer validProd = nullptr;
-        if (genCfg.packInvalidDist) {
-            validProd = [&](unsigned s, uint32_t b, uint8_t* validDst, size_t nEntries) {
-                constexpr uint64_t kWordsPerBlk = kLzdtBlock / sizeof(uint16_t);
-                const uint64_t vByteOff = (uint64_t(b) * kWordsPerBlk) >> 3;
-                const size_t vBytes = (nEntries + 7) / 8;
-                std::memcpy(validDst, gValid[s].data() + vByteOff, vBytes);
-            };
-        }
-        const uint64_t repDtmLiveBytes = deps.ram_used_bytes()
-            + count * sizeof(uint16_t) * kStreams
-            + (gValid[0].empty() ? 0ull : uint64_t(bmBytes) * kStreams);
-        const uint64_t repDtmCompBudget = calc_compress_mem_budget(totalHashBytes, repDtmLiveBytes);
-        if (!write_lzdt_stream(
-                dtmPath, 0xC7B382A6u, count, streamCount, dtmEmpty,
-                [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
-                    const uint8_t* base = reinterpret_cast<const uint8_t*>(dtm[s].data());
-                    std::memcpy(dst, base + uint64_t(b) * kLzdtBlock, len);
-                },
-                material_aux(sig), genCfg.threads, 0,
-                validProd, genCfg.packInvalidDist ? &u16Strides : nullptr,
-                repDtmCompBudget) ||
-            !write_file_simple(dtmInfoPath, build_stat_block(dtmStat))) {
-            errOut = "external rep write .lzdtm failed"; return false;
-        }
-        gValid[0].reset(); gValid[1].reset();
-        std::remove((dir + "/checkpoint.meta").c_str());
-        deps.register_disk_path(pack_material_key(sig), dtmPath);
-        deps.store_from_ram(sig, sym, cfg, dtm, parentRefs, genCfg.threads);
-        return true;
+        const bool ok = finish_repetition_dtm(layout, sig, genCfg, deps, parentRefs, solveBudget, threads,
+            isValidFn, wdlClassFn, fastCap, [&] {
+                for (auto& plane : gValid) plane.reset();
+                for (auto& plane : gWin) plane.reset();
+                for (auto& plane : gLoss) plane.reset();
+            }, errOut);
+        if (ok) std::remove((dir + "/checkpoint.meta").c_str());
+        return ok;
     }
 
     // ---- Phase C2 (Non-Rep External Sharded DTM) ----

@@ -325,56 +325,6 @@ struct RetroSeed {
     }
 };
 
-// One cache line holds the bits and its global prefix. Indices exposed to
-// move generation and file writers remain in the canonical on-disk order.
-class PositionRank {
-    struct alignas(64) Block { uint64_t prefix; uint64_t bits[7]; };
-    static_assert(sizeof(Block) == 64, "rank block must fit a cache line");
-    LargeBuf<Block> blocks_;
-    uint64_t size_ = 0;
-
-public:
-    template<class Included>
-    bool build(uint64_t count, int threads, Included included) {
-        const uint64_t blocks = (count + 447) / 448;
-        if (!blocks_.allocate(size_t(blocks), false)) return false;
-        fast_parallel_for(0, blocks, 128, threads, [&](uint64_t lo, uint64_t hi) {
-            for (uint64_t b = lo; b < hi; ++b) {
-                auto& row = blocks_[b];
-                row = {};
-                const uint64_t base = b * 448;
-                const uint64_t end = std::min<uint64_t>(448, count - base);
-                for (uint64_t j = 0; j < end; ++j) {
-                    if (!included(base + j)) continue;
-                    row.bits[j / 64] |= uint64_t(1) << (j % 64);
-                    ++row.prefix;
-                }
-            }
-        });
-        size_ = 0;
-        for (uint64_t b = 0; b < blocks; ++b) {
-            auto& prefix = blocks_[b].prefix;
-            const uint64_t local = prefix;
-            prefix = size_;
-            size_ += local;
-        }
-        return true;
-    }
-    void reset() { blocks_.reset(); size_ = 0; }
-    uint64_t size() const { return size_; }
-    uint64_t bytes() const { return blocks_.size() * sizeof(Block); }
-    uint64_t slot(uint64_t index) const {
-        const auto& row = blocks_[index / 448];
-        const unsigned offset = unsigned(index % 448);
-        const unsigned word = offset / 64;
-        const uint64_t bit = uint64_t(1) << (offset % 64);
-        if (!(row.bits[word] & bit)) return UINT64_MAX;
-        uint64_t rank = row.prefix + popcnt64(row.bits[word] & (bit - 1));
-        for (unsigned i = 0; i < word; ++i) rank += popcnt64(row.bits[i]);
-        return rank;
-    }
-};
-
 // Preserve the invalid sentinel when illegal positions have no backing word.
 template<bool Indexed>
 struct DtmPlaneView {
@@ -508,6 +458,28 @@ public:
     }
 
     bool allocated() const { return !overflow_.load(std::memory_order_relaxed); }
+    bool is_ranked() const { return codeRank_ != nullptr || lossRank_ != nullptr; }
+
+    inline void seed_dense(int worker, int side, Index i, uint16_t c, uint8_t dg) {
+        if (embedDeg_) {
+            if (c == kPending) c = (uint16_t)(kPending | dg);
+            atomic_u16_store_relaxed(&code_[side][i], c);
+        } else {
+            atomic_u16_store_relaxed(&code_[side][i], c);
+            atomic_u8_store_relaxed(&deg_[side][i], dg);
+        }
+        if (c < kPending) {
+            const uint32_t d = c & kDistance;
+            if (!dense_[side][d].load(std::memory_order_relaxed)) {
+                auto& b = work_[worker].bucket[side][d];
+                b.push_back(i);
+                if (b.size() >= denseThreshold_) {
+                    dense_[side][d].store(true, std::memory_order_relaxed);
+                    std::vector<Index>().swap(b);
+                }
+            }
+        }
+    }
 
     inline void seed(int worker, int side, Index i, uint16_t c, uint8_t dg) {
         const uint64_t slot = code_slot(side, i);
@@ -1823,6 +1795,54 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
     dtcExpand127Out = expand127;
 }
 
+class RepCaptureSummary {
+    PositionRank ranks_[2];
+    LargeBuf<uint16_t> edges_[2];
+    bool enabled_ = false;
+
+public:
+    template<class WdlFn>
+    void build(uint64_t count, int streams, int threads, uint64_t budget, WdlFn&& wdl,
+               bool allowDefault = false) {
+        budget = std::min<uint64_t>(budget, 128ull << 20);
+        if (const char* disable = std::getenv("XQ_NO_REP_CAPTURE_CACHE"))
+            if (std::strcmp(disable, "1") == 0) return;
+        const char* force = std::getenv("XQ_REP_CAPTURE_CACHE");
+        const bool forced = force && std::strcmp(force, "1") == 0;
+        if (!allowDefault && !forced) return;
+        if (PositionRank::storage_bytes(count) * streams >= budget) return;
+        uint64_t bytes = 0;
+        for (int s = 0; s < streams; ++s) {
+            if (!ranks_[s].build(count, threads, [&](uint64_t i) { return wdl(s, i) == 2; })) { reset(); return; }
+            bytes += ranks_[s].bytes() + sizeof(uint16_t) * ranks_[s].size();
+        }
+        if (bytes > budget) { reset(); return; }
+        for (int s = 0; s < streams; ++s) {
+            if (!edges_[s].allocate(size_t(ranks_[s].size()), true)) { reset(); return; }
+        }
+        enabled_ = true;
+    }
+    void reset() {
+        for (auto& rank : ranks_) rank.reset();
+        for (auto& plane : edges_) plane.reset();
+        enabled_ = false;
+    }
+    uint64_t bytes() const { return ranks_[0].bytes() + ranks_[1].bytes() +
+        sizeof(uint16_t) * (edges_[0].size() + edges_[1].size()); }
+    void record(int s, uint64_t i, uint16_t distance) {
+        if (!enabled_ || !distance) return;
+        const uint64_t slot = ranks_[s].slot(i);
+        if (slot != UINT64_MAX) edges_[s][slot] = distance;
+    }
+    bool lookup(int s, uint64_t i, unsigned& distance) const {
+        if (!enabled_) return false;
+        const uint64_t slot = ranks_[s].slot(i);
+        if (slot == UINT64_MAX) return false;
+        distance = edges_[s][slot];
+        return true;
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Native 18.2 DTM seeding from 2-bit WDL (frees DTC before DTM starts!)
 // Supports both 2-stream & SingleStream, with parallelized Stage 2/3/4/5.
@@ -1833,7 +1853,8 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                                  WdlFn&& wdl_class,
                                  Plane (&dtm)[2],
                                  bool thinkDoubleChase, Capture&& capture, int threads,
-                                 uint64_t remDegBudgetBytes = UINT64_MAX) {
+                                 uint64_t remDegBudgetBytes = UINT64_MAX,
+                                 RepCaptureSummary* captureSummary = nullptr) {
     constexpr int kStreams = SingleStream ? 1 : 2;
     const uint64_t count = layout.count;
     const size_t bmBytes = (size_t)((count + 7) / 8);
@@ -1866,130 +1887,146 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
     for (int s = 0; s < kStreams; ++s) unsettled[s].allocate(bmBytes, true);
 
     // Stage 1: init_capture_and_mate (odometer incremental decode + for_each_legal_move!)
+    // Compile-time specialization eliminates captureSummary branches/registers on the default path
+    // without duplicating Stages 2-5.
     std::atomic<uint32_t> phaseAtom[2];
     phaseAtom[0].store(2, std::memory_order_relaxed);
     phaseAtom[1].store(2, std::memory_order_relaxed);
 
-    auto eval_stage1_stream = [&](int s, uint64_t i, uint8_t cls, const RetroLayout::Position& p,
-                                  uint32_t localPhase[2]) {
-        bool anyLegal = false;
-        bool hasQuiet = false;
-        uint16_t best = (cls == 1) ? 0u : 0x7F8u;
-        layout.for_each_legal_move(
-            p, s,
-            [&](uint8_t cap, int from, int to) {
-                anyLegal = true;
-                const uint16_t code = capture(cap, s ^ 1, p, from, to);
-                if (code == 0 || code == 0xFFFFu) return;
-                const uint16_t c = code & 0x0FFFu;
-                if (!c) return;
-                const uint16_t d = c & 0x07FFu;
-                if (cls == 2) {
-                    if (!(c & 0x0800u)) {
-                        const uint16_t edge = (uint16_t)(d + (d & 1u));
-                        if (edge < best) best = edge;
+    auto run_stage1 = [&](auto useSummaryTag) {
+        constexpr bool UseCaptureSummary = decltype(useSummaryTag)::value;
+        auto eval_stage1_stream = [&](int s, uint64_t i, uint8_t cls, const RetroLayout::Position& p,
+                                      uint32_t localPhase[2]) {
+            bool anyLegal = false;
+            bool hasQuiet = false;
+            uint16_t best = (cls == 1) ? 0u : 0x7F8u;
+            uint16_t shortestCapture = 0;
+            layout.for_each_legal_move(
+                p, s,
+                [&](uint8_t cap, int from, int to) {
+                    anyLegal = true;
+                    const uint16_t code = capture(cap, s ^ 1, p, from, to);
+                    if (code == 0 || code == 0xFFFFu) return;
+                    const uint16_t c = code & 0x0FFFu;
+                    if (!c) return;
+                    const uint16_t d = c & 0x07FFu;
+                    if (cls == 2) {
+                        if (!(c & 0x0800u)) {
+                            const uint16_t edge = (uint16_t)(d + (d & 1u));
+                            if (edge < best) best = edge;
+                            if constexpr (UseCaptureSummary) {
+                                // Refinement uses the uncapped edge and ignores zero-distance words.
+                                if (code < kInvalid && d && (!shortestCapture || edge < shortestCapture))
+                                    shortestCapture = edge;
+                            }
+                        }
+                    } else {
+                        if (c & 0x0800u) {
+                            const uint16_t edge = (uint16_t)(d + ((d & 1u) ^ 1u));
+                            if (edge > best) best = edge;
+                        }
                     }
-                } else {
-                    if (c & 0x0800u) {
-                        const uint16_t edge = (uint16_t)(d + ((d & 1u) ^ 1u));
-                        if (edge > best) best = edge;
-                    }
-                }
-            },
-            [&](uint8_t, uint8_t, int, int) {
-                anyLegal = true;
-                hasQuiet = true;
-            });
-        if (cls == 1 && !anyLegal) { dtm[s][i] = 1; return; }
-        uint16_t word = 0;
-        if (cls == 2) {
-            if (best != 0x7F8u) word = best | 0x0800u;
-            bm_set(unsettled[s].data(), i);
-        } else {
-            if (best == 0) bm_set(unsettled[s].data(), i);
-            else if (!hasQuiet) word = best;
-            else { word = best | 0x0800u; bm_set(unsettled[s].data(), i); }
-        }
-        dtm[s][i] = word;
-        const uint32_t dist = word & 0x07FFu;
-        const int wSide = SingleStream ? 0 : ((cls == 2) ? s : (s ^ 1));
-        if (dist > localPhase[wSide]) localPhase[wSide] = dist;
-    };
+                },
+                [&](uint8_t, uint8_t, int, int) {
+                    anyLegal = true;
+                    hasQuiet = true;
+                });
+            if constexpr (UseCaptureSummary) {
+                if (cls == 2) captureSummary->record(s, i, shortestCapture);
+            }
+            if (cls == 1 && !anyLegal) { dtm[s][i] = 1; return; }
+            uint16_t word = 0;
+            if (cls == 2) {
+                if (best != 0x7F8u) word = best | 0x0800u;
+                bm_set(unsettled[s].data(), i);
+            } else {
+                if (best == 0) bm_set(unsettled[s].data(), i);
+                else if (!hasQuiet) word = best;
+                else { word = best | 0x0800u; bm_set(unsettled[s].data(), i); }
+            }
+            dtm[s][i] = word;
+            const uint32_t dist = word & 0x07FFu;
+            const int wSide = SingleStream ? 0 : ((cls == 2) ? s : (s ^ 1));
+            if (dist > localPhase[wSide]) localPhase[wSide] = dist;
+        };
 
-    fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
-        uint32_t localPhase[2] = {2, 2};
-        if (canOdometer) {
-            const uint8_t g0 = layout.activeGroups[0];
-            const auto& gr0 = layout.group[g0];
-            const uint64_t r0Radix = gr0.radix;
-            const uint8_t n0 = gr0.pieceCount;
-            uint64_t curIdx = lo;
-            while (curIdx < hi) {
-                uint64_t r0Start = 0;
-                const uint64_t outerIdx = gr0.radixDiv.divmod(curIdx, r0Start);
-                const uint64_t runLen = std::min<uint64_t>(r0Radix - r0Start, hi - curIdx);
-                RetroLayout::Position p;
-                if (!layout.decode_outer<true>(outerIdx, p)) {
-                    for (uint64_t u = 0; u < runLen; ++u)
-                        for (int s = 0; s < kStreams; ++s) dtm[s][curIdx + u] = 0xFFFFu;
-                    curIdx += runLen;
-                    continue;
+        fast_parallel_for(0, count, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+            uint32_t localPhase[2] = {2, 2};
+            if (canOdometer) {
+                const uint8_t g0 = layout.activeGroups[0];
+                const auto& gr0 = layout.group[g0];
+                const uint64_t r0Radix = gr0.radix;
+                const uint8_t n0 = gr0.pieceCount;
+                uint64_t curIdx = lo;
+                while (curIdx < hi) {
+                    uint64_t r0Start = 0;
+                    const uint64_t outerIdx = gr0.radixDiv.divmod(curIdx, r0Start);
+                    const uint64_t runLen = std::min<uint64_t>(r0Radix - r0Start, hi - curIdx);
+                    RetroLayout::Position p;
+                    if (!layout.decode_outer<true>(outerIdx, p)) {
+                        for (uint64_t u = 0; u < runLen; ++u)
+                            for (int s = 0; s < kStreams; ++s) dtm[s][curIdx + u] = 0xFFFFu;
+                        curIdx += runLen;
+                        continue;
+                    }
+                    const Squares outerOcc = p.occupied;
+                    const int8_t outerK0 = p.board.kingPos[0], outerK1 = p.board.kingPos[1];
+                    const uint8_t outerAtk0 = p.attackCount[0], outerAtk1 = p.attackCount[1];
+                    for (uint64_t u = 0; u < runLen; ++u, ++curIdx) {
+                        uint8_t clsArr[2] = {};
+                        unsigned needMask = 0;
+                        for (int s = 0; s < kStreams; ++s) {
+                            if (!is_valid(s, curIdx)) { dtm[s][curIdx] = 0xFFFFu; continue; }
+                            const uint8_t cls = wdl_class(s, curIdx);
+                            if (cls == 0) { dtm[s][curIdx] = 0; continue; }
+                            clsArr[s] = cls;
+                            needMask |= (1u << s);
+                        }
+                        if (!needMask) continue;
+                        const uint16_t r0 = (uint16_t)(r0Start + u);
+                        const uint8_t* sqs0 = gr0.sqs[r0].sq;
+                        p.rank[g0] = r0;
+                        for (uint8_t k = 0; k < n0; ++k) {
+                            const uint8_t sq = sqs0[k], code = gr0.pieceType[k];
+                            p.board.sq[sq] = code;
+                            p.occupied.toggle(sq);
+                            const uint8_t t = piece_type(code);
+                            const int sd = side_of(code);
+                            if (t == QK) p.board.kingPos[sd] = (int8_t)sq;
+                            else if (t <= QC || t == QP) p.attackers[sd][p.attackCount[sd]++] = sq;
+                        }
+                        for (int s = 0; s < kStreams; ++s) {
+                            if (needMask & (1u << s))
+                                eval_stage1_stream(s, curIdx, clsArr[s], p, localPhase);
+                        }
+                        for (uint8_t k = 0; k < n0; ++k) p.board.sq[sqs0[k]] = 0;
+                        p.occupied = outerOcc;
+                        p.board.kingPos[0] = outerK0; p.board.kingPos[1] = outerK1;
+                        p.attackCount[0] = outerAtk0; p.attackCount[1] = outerAtk1;
+                    }
                 }
-                const Squares outerOcc = p.occupied;
-                const int8_t outerK0 = p.board.kingPos[0], outerK1 = p.board.kingPos[1];
-                const uint8_t outerAtk0 = p.attackCount[0], outerAtk1 = p.attackCount[1];
-                for (uint64_t u = 0; u < runLen; ++u, ++curIdx) {
-                    uint8_t clsArr[2] = {};
-                    unsigned needMask = 0;
+            } else {
+                for (uint64_t i = lo; i < hi; ++i) {
+                    RetroLayout::Position p;
+                    bool decoded = false;
                     for (int s = 0; s < kStreams; ++s) {
-                        if (!is_valid(s, curIdx)) { dtm[s][curIdx] = 0xFFFFu; continue; }
-                        const uint8_t cls = wdl_class(s, curIdx);
-                        if (cls == 0) { dtm[s][curIdx] = 0; continue; }
-                        clsArr[s] = cls;
-                        needMask |= (1u << s);
+                        if (!is_valid(s, i)) { dtm[s][i] = 0xFFFFu; continue; }
+                        const uint8_t cls = wdl_class(s, i);
+                        if (cls == 0) { dtm[s][i] = 0; continue; }
+                        if (!decoded) { layout.decode<true>(i, p); decoded = true; }
+                        eval_stage1_stream(s, i, cls, p, localPhase);
                     }
-                    if (!needMask) continue;
-                    const uint16_t r0 = (uint16_t)(r0Start + u);
-                    const uint8_t* sqs0 = gr0.sqs[r0].sq;
-                    p.rank[g0] = r0;
-                    for (uint8_t k = 0; k < n0; ++k) {
-                        const uint8_t sq = sqs0[k], code = gr0.pieceType[k];
-                        p.board.sq[sq] = code;
-                        p.occupied.toggle(sq);
-                        const uint8_t t = piece_type(code);
-                        const int sd = side_of(code);
-                        if (t == QK) p.board.kingPos[sd] = (int8_t)sq;
-                        else if (t <= QC || t == QP) p.attackers[sd][p.attackCount[sd]++] = sq;
-                    }
-                    for (int s = 0; s < kStreams; ++s) {
-                        if (needMask & (1u << s))
-                            eval_stage1_stream(s, curIdx, clsArr[s], p, localPhase);
-                    }
-                    for (uint8_t k = 0; k < n0; ++k) p.board.sq[sqs0[k]] = 0;
-                    p.occupied = outerOcc;
-                    p.board.kingPos[0] = outerK0; p.board.kingPos[1] = outerK1;
-                    p.attackCount[0] = outerAtk0; p.attackCount[1] = outerAtk1;
                 }
             }
-        } else {
-            for (uint64_t i = lo; i < hi; ++i) {
-                RetroLayout::Position p;
-                bool decoded = false;
-                for (int s = 0; s < kStreams; ++s) {
-                    if (!is_valid(s, i)) { dtm[s][i] = 0xFFFFu; continue; }
-                    const uint8_t cls = wdl_class(s, i);
-                    if (cls == 0) { dtm[s][i] = 0; continue; }
-                    if (!decoded) { layout.decode<true>(i, p); decoded = true; }
-                    eval_stage1_stream(s, i, cls, p, localPhase);
-                }
+            for (int s = 0; s < kStreams; ++s) {
+                uint32_t prev = phaseAtom[s].load(std::memory_order_relaxed);
+                while (localPhase[s] > prev &&
+                       !phaseAtom[s].compare_exchange_weak(prev, localPhase[s], std::memory_order_relaxed)) {}
             }
-        }
-        for (int s = 0; s < kStreams; ++s) {
-            uint32_t prev = phaseAtom[s].load(std::memory_order_relaxed);
-            while (localPhase[s] > prev &&
-                   !phaseAtom[s].compare_exchange_weak(prev, localPhase[s], std::memory_order_relaxed)) {}
-        }
-    });
+        });
+    };
+    if (captureSummary) run_stage1(std::true_type{});
+    else run_stage1(std::false_type{});
     uint32_t phase[2] = {phaseAtom[0].load(), phaseAtom[1].load()};
     const auto tS2Start = StageClock::now();
 
@@ -3228,12 +3265,12 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
 // ---------------------------------------------------------------------------
 // uint64-capable, parallelized refine_repetition_dtm
 // ---------------------------------------------------------------------------
-template<class Index, bool SingleStream, class Plane>
+template<class Index, bool SingleStream, class Plane, class Capture>
 bool refine_repetition_dtm_impl(const RetroLayout& layout,
                                 Plane (&dtmPlanes)[2],
                                 bool thinkDoubleChase,
-                                const std::function<uint16_t(uint8_t, int, const RetroLayout::Position&, int, int)>& capture,
-                                int threads) {
+                                Capture&& capture,
+                                int threads, const RepCaptureSummary* captureSummary = nullptr) {
     constexpr int kStreams = SingleStream ? 1 : 2;
     const uint64_t count = layout.count;
     const auto relevant = [](uint16_t code, bool win) {
@@ -3278,19 +3315,21 @@ bool refine_repetition_dtm_impl(const RetroLayout& layout,
         } else {
             if (bestQuiet + 1 <= distance) return false;
             unsigned cap = 0;
-            for (int j = 0; j < n; ++j) {
-                const int from = move_from(moves[j]), to = move_to(moves[j]);
-                const uint8_t victim = b.sq[to];
-                if (!victim) continue;
-                Squares occupied = p.occupied;
-                occupied.toggle(from);
-                const int king = piece_type(b.sq[from]) == QK ? to : b.kingPos[side];
-                if (layout.in_check(p, occupied, side, king, to)) continue;
-                const uint16_t code = capture(victim, side ^ 1, p, from, to);
-                if (relevant(code, false)) {
-                    const unsigned d = unsigned(code & kDtmPly);
-                    const unsigned edge = d + (d & 1u);
-                    cap = cap ? std::min(cap, edge) : edge;
+            if (!captureSummary || !captureSummary->lookup(side, index, cap)) {
+                for (int j = 0; j < n; ++j) {
+                    const int from = move_from(moves[j]), to = move_to(moves[j]);
+                    const uint8_t victim = b.sq[to];
+                    if (!victim) continue;
+                    Squares occupied = p.occupied;
+                    occupied.toggle(from);
+                    const int king = piece_type(b.sq[from]) == QK ? to : b.kingPos[side];
+                    if (layout.in_check(p, occupied, side, king, to)) continue;
+                    const uint16_t code = capture(victim, side ^ 1, p, from, to);
+                    if (relevant(code, false)) {
+                        const unsigned d = unsigned(code & kDtmPly);
+                        const unsigned edge = d + (d & 1u);
+                        cap = cap ? std::min(cap, edge) : edge;
+                    }
                 }
             }
             if (cap && cap <= distance) return false;
@@ -4046,6 +4085,121 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
             return !overflow.load(std::memory_order_relaxed);
         }
 
+        if (!prefetchCaptures && !rankedDtm && !buckets.is_ranked()) {
+            // Fast default seeding path: zero PendingSeed/prefetch bookkeeping, zero ranked
+            // slot indirection, and minimal register pressure inside `for_each_legal_move`.
+            const bool needDist = forDtm || saveDtmInit;
+            std::atomic<uint64_t> next{0};
+            parallel_workers(threads, [&](int tid) {
+                auto mark_invalid = [&](Index i) {
+                    for (int s = 0; s < kStreams; ++s) {
+                        buckets.seed_dense(tid, s, i, (uint16_t)kInvalid, 0xFFu);
+                        if (saveDtmInit) { dtmInit[s][i] = (uint16_t)kInvalid; quietInit[s][i] = 0xFFu; }
+                    }
+                };
+                auto eval_pos = [&](Index i, const RetroLayout::Position& p) {
+                    const auto& b = p.board;
+                    const bool face =
+                        (g.routes[b.kingPos[0]][b.kingPos[1]].flags & RetroGeometry::File) &&
+                        !p.occupied.intersects(g.routes[b.kingPos[0]][b.kingPos[1]].between);
+                    for (int s = 0; s < kStreams; ++s) {
+                        if (face || layout.in_check(p, p.occupied, s ^ 1, b.kingPos[s ^ 1])) {
+                            buckets.seed_dense(tid, s, i, (uint16_t)kInvalid, 0xFFu);
+                            if (saveDtmInit) { dtmInit[s][i] = (uint16_t)kInvalid; quietInit[s][i] = 0xFFu; }
+                            continue;
+                        }
+                        if (buildValid) bm_set(valid[s].data(), i);
+                        RetroSeed seed;
+                        layout.for_each_legal_move(
+                            p, s,
+                            [&](uint8_t cap, int from, int to) {
+                                const uint16_t code = fast_capture(cap, s ^ 1, p, from, to);
+                                if (code == 0 || code == kBlocked) seed.blocked = true;
+                                else if (code & kWin) {
+                                    if (needDist) seed.longest = std::max(seed.longest, uint16_t(code & kDistance));
+                                } else {
+                                    const uint16_t distance = needDist ? uint16_t((code & kDistance) + 1) : 2u;
+                                    if (!seed.shortest || distance < seed.shortest) seed.shortest = distance;
+                                }
+                            },
+                            [&](uint8_t grp, uint8_t slot, int, int to) {
+                                const auto& gr = layout.group[grp];
+                                if (gr.moves[(size_t(p.rank[grp]) * gr.pieceCount + slot) * 90 + to] == kNoRank)
+                                    seed.blocked = true;
+                                else ++seed.quiet;
+                            });
+                        if (!repRules && (seed.shortest > kDistance || (!seed.quiet && seed.longest == kDistance))) {
+                            overflow.store(true, std::memory_order_relaxed);
+                            seed.blocked = true;
+                            seed.shortest = 0;
+                        }
+                        buckets.seed_dense(tid, s, i, seed.code(forDtm), seed.deg());
+                        if (saveDtmInit) {
+                            dtmInit[s][i] = seed.code(true);
+                            quietInit[s][i] = seed.deg();
+                        }
+                    }
+                };
+
+                constexpr uint64_t batch = 1024;
+                for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                    const uint64_t stop = std::min(count, start + batch);
+                    if (canOdometer) {
+                        const uint8_t g0 = layout.activeGroups[0];
+                        const auto& gr0 = layout.group[g0];
+                        const uint64_t r0Radix = gr0.radix;
+                        const uint8_t n0 = gr0.pieceCount;
+                        uint64_t curIdx = start;
+                        while (curIdx < stop) {
+                            uint64_t r0Start = 0;
+                            const uint64_t outerIdx = gr0.radixDiv.divmod(curIdx, r0Start);
+                            const uint64_t runLen = std::min<uint64_t>(r0Radix - r0Start, stop - curIdx);
+                            RetroLayout::Position p;
+                            if (!layout.decode_outer<true>(outerIdx, p)) {
+                                for (uint64_t u = 0; u < runLen; ++u) mark_invalid((Index)(curIdx + u));
+                                curIdx += runLen;
+                                continue;
+                            }
+                            const Squares outerOcc = p.occupied;
+                            const int8_t outerK0 = p.board.kingPos[0], outerK1 = p.board.kingPos[1];
+                            const uint8_t outerAtk0 = p.attackCount[0], outerAtk1 = p.attackCount[1];
+                            for (uint64_t u = 0; u < runLen; ++u, ++curIdx) {
+                                const uint16_t r0 = (uint16_t)(r0Start + u);
+                                const uint8_t* sqs0 = gr0.sqs[r0].sq;
+                                bool collide = false;
+                                for (uint8_t k = 0; k < n0; ++k) {
+                                    if (p.board.sq[sqs0[k]]) { collide = true; break; }
+                                }
+                                if (collide) { mark_invalid((Index)curIdx); continue; }
+                                p.rank[g0] = r0;
+                                for (uint8_t k = 0; k < n0; ++k) {
+                                    const uint8_t sq = sqs0[k], code = gr0.pieceType[k];
+                                    p.board.sq[sq] = code;
+                                    p.occupied.toggle(sq);
+                                    const uint8_t t = piece_type(code);
+                                    const int side = side_of(code);
+                                    if (t == QK) p.board.kingPos[side] = (int8_t)sq;
+                                    else if (t <= QC || t == QP) p.attackers[side][p.attackCount[side]++] = sq;
+                                }
+                                eval_pos((Index)curIdx, p);
+                                for (uint8_t k = 0; k < n0; ++k) p.board.sq[sqs0[k]] = 0;
+                                p.occupied = outerOcc;
+                                p.board.kingPos[0] = outerK0; p.board.kingPos[1] = outerK1;
+                                p.attackCount[0] = outerAtk0; p.attackCount[1] = outerAtk1;
+                            }
+                        }
+                    } else {
+                        for (uint64_t curIdx = start; curIdx < stop; ++curIdx) {
+                            RetroLayout::Position p;
+                            if (!layout.decode<true>((Index)curIdx, p)) { mark_invalid((Index)curIdx); continue; }
+                            eval_pos((Index)curIdx, p);
+                        }
+                    }
+                }
+            });
+            return !overflow.load(std::memory_order_relaxed);
+        }
+
         std::atomic<uint64_t> next{0};
         parallel_workers(threads, [&](int tid) {
             struct PendingSeed { Index index; int side; RetroSeed seed; };
@@ -4588,7 +4742,7 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         auto isValid = [&](int s, uint64_t i) {
             return foldedValid ? wdl_get2(wdl[s].data(), i) != 3u : bm_get(valid[s].data(), i);
         };
-        rankedRepDtm = forceRankedDtm || (count >= (1ull << 20) &&
+        rankedRepDtm = forceRankedDtm || genCfg.repDtmPackedBytes || (count >= (1ull << 20) &&
             effSolveBudget / count < uint64_t(3 * kStreams));
         if (rankedRepDtm) {
             uint64_t rankedBytes = 0;
@@ -4596,7 +4750,8 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                 rankedRepDtm = dtmRank[s].build(count, threads, [&](uint64_t i) { return isValid(s, i); });
                 rankedBytes += dtmRank[s].bytes() + sizeof(uint16_t) * dtmRank[s].size();
             }
-            rankedRepDtm = rankedRepDtm && (forceRankedDtm || rankedBytes < count * sizeof(uint16_t) * kStreams);
+            rankedRepDtm = rankedRepDtm && (forceRankedDtm || genCfg.repDtmPackedBytes ||
+                rankedBytes < count * sizeof(uint16_t) * kStreams);
             if (!rankedRepDtm) for (auto& rank : dtmRank) rank.reset();
         }
         DtmPlaneView<true> indexedViews[2];
@@ -4614,13 +4769,23 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
             ((count + 3) / 4) * kStreams +
             (foldedValid ? 0ull : bmBytes * kStreams) +
             bmBytes * (uint64_t)(kStreams + 2);
+        if (genCfg.repDtmPackedBytes && (!rankedRepDtm || stage5TableBytes > effSolveBudget)) {
+            errOut = "measured compact repetition DTM exceeds solve budget";
+            return false;
+        }
         const uint64_t remDegBudget = calc_rep_dtm_remdeg_budget(
             solveBudgetBytes, totalHashBytes, deps.ram_used_bytes(), stage5TableBytes);
+        auto wdlClass = [&](int s, uint64_t i) { return wdl_get2(wdl[s].data(), i); };
+        RepCaptureSummary captureSummary;
+        captureSummary.build(count, kStreams, threads, remDegBudget, wdlClass, diskCapture);
+        if (captureSummary.bytes() && prof_enabled())
+            std::fprintf(stderr, "[prof] rep-capture-cache %llu bytes\n",
+                         (unsigned long long)captureSummary.bytes());
         auto seedDtm = [&](auto& views) {
             return seed_repetition_dtm_generic<Index, SingleStream>(
-                layout, isValid,
-                [&](int s, uint64_t i) { return wdl_get2(wdl[s].data(), i); },
-                views, genCfg.thinkDoubleChase, fast_capture, threads, remDegBudget);
+                layout, isValid, wdlClass, views, genCfg.thinkDoubleChase, fast_capture,
+                threads, remDegBudget - captureSummary.bytes(),
+                captureSummary.bytes() ? &captureSummary : nullptr);
         };
         const bool seedOk = rankedRepDtm ? seedDtm(indexedViews) : seedDtm(denseViews);
         if (!seedOk) {
@@ -4632,7 +4797,8 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
 
         auto refineDtm = [&](auto& views) {
             return refine_repetition_dtm_impl<Index, SingleStream>(
-                layout, views, genCfg.thinkDoubleChase, fast_capture, threads);
+                layout, views, genCfg.thinkDoubleChase, fast_capture, threads,
+                captureSummary.bytes() ? &captureSummary : nullptr);
         };
         if (!(rankedRepDtm ? refineDtm(indexedViews) : refineDtm(denseViews))) {
             errOut = "retrograde distance overflow (repetition DTM refine)";
@@ -4852,6 +5018,173 @@ bool refine_repetition_dtm_fast(const RetroLayout& layout,
         : refine_repetition_dtm_impl<uint64_t, false>(layout, planes, thinkDoubleChase, capture, threads);
 }
 
+bool finish_repetition_dtm(const RetroLayout& layout, const MaterialSignature& sig,
+                           const GenConfig& cfg, DepStore& deps, int parentRefs,
+                           uint64_t solveBudget, int threads,
+                           const std::function<bool(int, uint64_t)>& isValid,
+                           const std::function<uint8_t(int, uint64_t)>& wdl,
+                           const std::function<uint16_t(uint8_t, int, const RetroLayout::Position&, int, int)>& capture,
+                           const std::function<void()>& releaseWdl,
+                           std::string& error) {
+    const uint64_t n = layout.count;
+    const bool sym = layout.symmetric;
+    const int streams = sym ? 1 : 2;
+    const uint64_t bitmapBytes = ((n + 7) / 8) * (4 * streams + 2);
+    const uint64_t hashBytes = cfg.hashMB * (1ull << 20);
+    PositionRank ranks[2];
+    LargeBuf<uint16_t> distances[2];
+    const bool forceRank = std::getenv("XQ_RANKED_DTM") != nullptr;
+    const bool requireRank = cfg.repDtmPackedBytes != 0;
+    const uint64_t denseBytes = n * streams * sizeof(uint16_t);
+    bool indexed = forceRank || requireRank || (n >= (1ull << 20) && denseBytes + bitmapBytes + n > solveBudget);
+    uint64_t distanceBytes = denseBytes;
+    if (indexed) {
+        uint64_t bytes = 0;
+        for (int s = 0; s < streams && indexed; ++s) {
+            indexed = ranks[s].build(n, threads, [&](uint64_t i) { return isValid(s, i); });
+            bytes += ranks[s].bytes() + sizeof(uint16_t) * ranks[s].size();
+        }
+        indexed = indexed && (forceRank || requireRank || bytes < denseBytes);
+        if (indexed) distanceBytes = bytes;
+        else for (auto& rank : ranks) rank.reset();
+    }
+    if (requireRank && (!indexed || distanceBytes + bitmapBytes > solveBudget)) {
+        error = "measured repetition DTM exceeds solve budget";
+        return false;
+    }
+    for (int s = 0; s < streams; ++s) {
+        if (!distances[s].allocate(size_t(indexed ? ranks[s].size() : n), true, threads)) {
+            error = "OOM repetition DTM distance planes";
+            return false;
+        }
+    }
+    if (indexed && prof_enabled())
+        std::fprintf(stderr, "[prof] packed rep DTM %llu bytes\n", (unsigned long long)distanceBytes);
+    const uint64_t extra = calc_rep_dtm_remdeg_budget(solveBudget, hashBytes, deps.ram_used_bytes(),
+                                                      distanceBytes + bitmapBytes);
+    bool hasDiskDep = false;
+    for (uint64_t ck : direct_child_keys(sig)) {
+        const auto* dt = deps.find(ck);
+        if (dt && dt->onDisk) { hasDiskDep = true; break; }
+    }
+    RepCaptureSummary summary;
+    summary.build(n, streams, threads, extra, wdl, hasDiskDep);
+    if (summary.bytes() && prof_enabled())
+        std::fprintf(stderr, "[prof] rep-capture-cache %llu bytes\n", (unsigned long long)summary.bytes());
+    auto solve = [&](auto& planes, auto index, auto single) {
+        using Index = decltype(index);
+        constexpr bool Single = decltype(single)::value;
+        if (!seed_repetition_dtm_generic<Index, Single>(layout, isValid, wdl, planes, cfg.thinkDoubleChase,
+                capture, threads, extra - summary.bytes(), summary.bytes() ? &summary : nullptr)) {
+            error = "repetition DTM seed failed";
+            return false;
+        }
+        releaseWdl();
+        prof_mark("rep:dtm-seed");
+        if (!refine_repetition_dtm_impl<Index, Single>(layout, planes, cfg.thinkDoubleChase, capture, threads,
+                summary.bytes() ? &summary : nullptr)) {
+            error = "repetition DTM refinement failed";
+            return false;
+        }
+        prof_mark("rep:dtm-ref");
+        return true;
+    };
+    auto dispatch = [&](auto& planes, auto index) {
+        return sym ? solve(planes, index, std::true_type{}) : solve(planes, index, std::false_type{});
+    };
+    auto run = [&](auto& planes) {
+        return n <= UINT32_MAX ? dispatch(planes, uint32_t{}) : dispatch(planes, uint64_t{});
+    };
+    if (indexed) {
+        DtmPlaneView<true> planes[2] = {{distances[0].data(), &ranks[0]}, {distances[1].data(), &ranks[1]}};
+        if (!run(planes)) return false;
+    } else {
+        DtmPlaneView<false> planes[2] = {{distances[0].data()}, {distances[1].data()}};
+        if (!run(planes)) return false;
+    }
+    summary.reset();
+    auto word_at = [&](int stream, uint64_t i) -> uint16_t {
+        if (!indexed) return distances[stream][i];
+        const uint64_t slot = ranks[stream].slot(i);
+        return slot == UINT64_MAX ? 0xFFFFu : distances[stream][slot];
+    };
+    StatBlock stat{};
+    for (int s = 0; s < 2; ++s) {
+        struct Partial { uint64_t win = 0, loss = 0, draw = 0, invalid = 0, index = 0; uint16_t max = 0; };
+        std::vector<Partial> partial(threads);
+        std::atomic<uint64_t> next{0};
+        const int stream = sym ? 0 : s;
+        parallel_workers(threads, [&](int tid) {
+            auto& p = partial[tid];
+            for (uint64_t lo; (lo = next.fetch_add(4096, std::memory_order_relaxed)) < n;) {
+                for (uint64_t i = lo; i < std::min<uint64_t>(n, lo + 4096); ++i) {
+                    const auto word = word_at(stream, sym && s == 1 ? layout.flip_index(i) : i);
+                    if (word == 0xFFFFu) { ++p.invalid; continue; }
+                    const auto value = uint16_t(word & (kDtmWin | kDtmPly));
+                    if (!value) { ++p.draw; continue; }
+                    if (!(value & kDtmWin)) { ++p.loss; continue; }
+                    ++p.win;
+                    const auto d = uint16_t(value & kDtmPly);
+                    if (d > p.max || (d == p.max && i < p.index)) { p.max = d; p.index = i; }
+                }
+            }
+        });
+        for (const auto& p : partial) {
+            stat.longwinCount[s] += p.win; stat.normalCount[s] += p.loss;
+            stat.zeroCount[s] += p.draw; stat.invalidCount[s] += p.invalid;
+            if (p.max > stat.maxDistance[s] || (p.max == stat.maxDistance[s] && p.index < stat.maxIdx[s])) {
+                stat.maxDistance[s] = p.max; stat.maxIdx[s] = p.index;
+            }
+        }
+        if (stat.maxDistance[s]) {
+            RetroLayout::Position p;
+            layout.decode<false>(stat.maxIdx[s], p);
+            stat.text[s] = format_info_board_text(p.board, s);
+        }
+    }
+    bool empty[2] = {true, true};
+    for (int s = 0; s < streams; ++s) empty[s] = !stat.longwinCount[s] && !stat.normalCount[s];
+    constexpr uint64_t wordsPerBlock = (1ull << 20) / sizeof(uint16_t);
+    const auto strides = cfg.packInvalidDist ? compute_u16_strides(layout.cfg) : std::vector<size_t>{};
+    ValidBitsProducer validProducer;
+    if (cfg.packInvalidDist) {
+        validProducer = [&](unsigned s, uint32_t block, uint8_t* dst, size_t entries) {
+            std::memset(dst, 0, (entries + 7) / 8);
+            const uint64_t base = uint64_t(block) * wordsPerBlock;
+            for (size_t i = 0; i < entries; ++i) if (word_at(s, base + i) != 0xFFFFu) bm_set(dst, i);
+        };
+    }
+    const std::string base = "dtm/" + material_name(sig);
+    const auto path = base + ".lzdtm";
+    if (!write_lzdt_stream(path, 0xC7B382A6u, n, streams, empty,
+            [&](unsigned s, uint32_t block, uint8_t* dst, size_t len) {
+                const uint64_t baseIndex = uint64_t(block) * wordsPerBlock;
+                auto* out = reinterpret_cast<uint16_t*>(dst);
+                for (size_t i = 0; i < len / sizeof(uint16_t); ++i) {
+                    const auto word = word_at(s, baseIndex + i);
+                    out[i] = word == 0xFFFFu ? 0u : uint16_t(word & (kDtmWin | kDtmPly));
+                }
+            }, material_aux(sig), cfg.threads, 0, validProducer, cfg.packInvalidDist ? &strides : nullptr,
+            calc_compress_mem_budget(hashBytes, distanceBytes + deps.ram_used_bytes())) ||
+        !write_file_simple(base + ".info", build_stat_block(stat))) {
+        error = "write repetition DTM failed";
+        return false;
+    }
+    deps.register_disk_path(pack_material_key(sig), path);
+    if (!indexed && parentRefs > 0) {
+        for (int s = 0; s < streams; ++s) {
+            fast_parallel_for(0, n, 4096, threads, [&](uint64_t lo, uint64_t hi) {
+                for (uint64_t i = lo; i < hi; ++i) {
+                    auto& word = distances[s][i];
+                    word = word == 0xFFFFu ? 0u : uint16_t(word & (kDtmWin | kDtmPly));
+                }
+            });
+        }
+        return deps.store_from_ram(sig, sym, layout.cfg, distances, parentRefs, threads);
+    }
+    return true;
+}
+
 bool refine_repetition_dtm(TableCtx& tc, bool thinkDoubleChase, const DtmCaptureLookup& capture) {
     if (!tc.count || tc.dtm[0].size() != tc.count || tc.dtm[1].size() != tc.count) return false;
     RetroLayout layout(tc.cfg, false);
@@ -4970,6 +5303,12 @@ uint64_t calc_rep_dtm_ram_bytes(uint64_t count, bool symmetric) {
     //   2*s*N (u16 dtm) + 0.25*s*N (wdl+valid) + 0.125*s*N (unsettled) + 0.25*N (2 shared bitmaps)
     //   = 2.625 * N (sym, s=1) or 5.0 * N (asym, s=2) -> strictly lower than 18.2's 5.25N!
     return mul_div_ceil_sat(count, symmetric ? 21ull : 40ull, 8ull);
+}
+
+uint64_t calc_rep_dtm_route_bytes(uint64_t count, bool symmetric, uint64_t packedDistanceBytes) {
+    if (!packedDistanceBytes) return calc_rep_dtm_ram_bytes(count, symmetric);
+    const uint64_t bitmapBytes = mul_sat((count / 8 + (count % 8 != 0)), symmetric ? 6 : 10);
+    return packedDistanceBytes > UINT64_MAX - bitmapBytes ? UINT64_MAX : packedDistanceBytes + bitmapBytes;
 }
 
 uint64_t calc_bitmap_ram_bytes(uint64_t count, bool symmetric, bool repRules, bool needDtm) {
@@ -5104,11 +5443,13 @@ RouteDecision decide_table_route(const MaterialSignature& sigCanonical,
     d.directDepsBytes = calc_direct_deps_ram_bytes(sigCanonical);
     d.effectiveNeedDtm = needDtm;
 
-    const uint64_t compactFull = calc_compact_ram_bytes(count, sym, repRules, true);
     const uint64_t compactNoDtm = calc_compact_ram_bytes(count, sym, repRules, false);
-    const uint64_t repDtmNeed = calc_rep_dtm_ram_bytes(count, sym);
-    const uint64_t bitmapFull = calc_bitmap_ram_bytes(count, sym, repRules, true);
+    const uint64_t repDtmNeed = calc_rep_dtm_route_bytes(count, sym, cfg.repDtmPackedBytes);
     const uint64_t bitmapNoDtm = calc_bitmap_ram_bytes(count, sym, repRules, false);
+    const uint64_t compactFull = repRules && cfg.repDtmPackedBytes ? std::max(compactNoDtm, repDtmNeed)
+        : calc_compact_ram_bytes(count, sym, repRules, true);
+    const uint64_t bitmapFull = repRules && cfg.repDtmPackedBytes ? std::max(bitmapNoDtm, repDtmNeed)
+        : calc_bitmap_ram_bytes(count, sym, repRules, true);
 
     // Build per-table cache tiers:
     // - Tier 0 (fast): default dynamic DepStore budget (65%-85% solveBudget).
@@ -5198,7 +5539,7 @@ RouteDecision decide_table_route(const MaterialSignature& sigCanonical,
         } else if (be == SolverMode::PawnSlice) {
             if (!hasPawns) return r;
             r.slicePlan = plan_pawn_slicer(sigCanonical, rank, tier.solveBudget, totalBytes,
-                                           wantDtm, cfg.sliceBitmap, cfg.packInvalidDist);
+                                           wantDtm, cfg.sliceBitmap, cfg.packInvalidDist, cfg.repDtmPackedBytes);
             r.estSolveRam = r.slicePlan.estPeakRamBytes;
             r.minReqRam = r.slicePlan.minRequiredRamBytes;
             r.memOk = r.slicePlan.valid && r.slicePlan.feasible;
@@ -5241,6 +5582,7 @@ RouteDecision decide_table_route(const MaterialSignature& sigCanonical,
         d.effectiveNeedDtm = wantDtm;
         d.usedTightDepCache = tier.tight;
         d.solveBudgetBytes = tier.solveBudget;
+        d.repDtmPackedBytes = wantDtm ? cfg.repDtmPackedBytes : 0;
         d.estSolveRamBytes = er.estSolveRam;
         d.estTmpDiskBytes = er.estTmpDisk;
         d.depRamBytes = er.depRam;
@@ -5389,8 +5731,53 @@ RouteDecision decide_table_route(const MaterialSignature& sigCanonical,
 // ---------------------------------------------------------------------------
 // Generator driver (pruned incremental closure, verification, locality scheduling)
 // ---------------------------------------------------------------------------
+namespace {
+RouteDecision choose_generation_route(const MaterialSignature& sig, const RankConfig& rank,
+                                      const GenConfig& cfg, bool needDtm, int parentRefs) {
+    const auto before = decide_table_route(sig, rank, cfg, needDtm, parentRefs);
+    if (!needDtm || !has_repetition_rules_sig(sig)) return before;
+    const bool denseFits = before.feasible && !before.fellBackNoDtm &&
+        before.estSolveRamBytes <= before.solveBudgetBytes;
+    if (denseFits && (cfg.mode != SolverMode::Auto || before.backend == SolverMode::Compact)) return before;
+    const bool sym = sig.red == sig.black;
+    const int streams = sym ? 1 : 2;
+    GenConfig packed = cfg;
+    const uint64_t rankBytes = PositionRank::storage_bytes(rank.logicalEntryCount) * streams;
+    packed.repDtmPackedBytes = rankBytes;
+    const auto floor = decide_table_route(sig, rank, packed, true, parentRefs);
+    if (!floor.feasible || floor.fellBackNoDtm || floor.estSolveRamBytes > floor.solveBudgetBytes ||
+        (denseFits && floor.backend == before.backend)) return before;
+
+    // Count the legal slots for exactly the streams the solver will store.
+    // This scan builds no move tables, ranks, or per-position arrays.
+    RetroLayout layout(rank, false, /*buildMoves=*/false);
+    std::atomic<uint64_t> legal{0};
+    fast_parallel_for(0, layout.count, 4096, cfg.threads, [&](uint64_t lo, uint64_t hi) {
+        uint64_t local = 0;
+        const auto& geometry = retro_geo();
+        for (uint64_t i = lo; i < hi; ++i) {
+            RetroLayout::Position p;
+            if (!layout.decode<true>(i, p)) continue;
+            const auto& ray = geometry.routes[p.board.kingPos[0]][p.board.kingPos[1]];
+            if ((ray.flags & RetroGeometry::File) && !p.occupied.intersects(ray.between)) continue;
+            for (int s = 0; s < streams; ++s)
+                local += !layout.in_check(p, p.occupied, s ^ 1, p.board.kingPos[s ^ 1]);
+        }
+        legal.fetch_add(local, std::memory_order_relaxed);
+    });
+    packed.repDtmPackedBytes = rankBytes + mul_sat(legal.load(), sizeof(uint16_t));
+    if (packed.repDtmPackedBytes >= mul_sat(rank.logicalEntryCount, streams * sizeof(uint16_t))) return before;
+    const auto after = decide_table_route(sig, rank, packed, true, parentRefs);
+    if (!after.feasible || after.fellBackNoDtm || after.estSolveRamBytes > after.solveBudgetBytes) return before;
+    if (denseFits && after.backend == before.backend) return before;
+    return after;
+}
+} // namespace
+
 Generator::Generator(const GenConfig& cfg) : cfg_(cfg) {
 #ifdef _WIN32
+    if (cfg.hashMB <= (SIZE_MAX >> 20))
+        LargePageArena::instance().set_budget_bytes(size_t(cfg.hashMB) << 20);
     if (const char* arena = std::getenv("XQ_WIN_ARENA")) {
         if (std::strcmp(arena, "1") == 0 && cfg.hashMB <= (SIZE_MAX >> 20))
             LargeBufArena::instance().reserve(size_t(cfg.hashMB) << 20);
@@ -5663,7 +6050,13 @@ int Generator::generate_batch(const std::vector<std::string>& names) {
             targetNeedDtm = rd.effectiveNeedDtm;
         }
         std::string existingDtm;
-        if (cfg_.skipExisting && !wantDump && target_complete_on_disk(t, *rk, targetNeedDtm, &existingDtm)) {
+        bool reusable = cfg_.skipExisting && !wantDump &&
+            target_complete_on_disk(t, *rk, targetNeedDtm, &existingDtm);
+        if (reusable && cfg_.saveDtm == SaveDtmMode::Auto && !targetNeedDtm && existingDtm.empty() &&
+            choose_generation_route(t, *rk, cfg_, true, 0).effectiveNeedDtm) {
+            reusable = target_complete_on_disk(t, *rk, true, &existingDtm);
+        }
+        if (reusable) {
             skippedTargets.insert(tk);
             if (!existingDtm.empty()) reusedDepPaths[tk] = existingDtm;
         } else {
@@ -5819,13 +6212,14 @@ int Generator::generate_batch(const std::vector<std::string>& names) {
             const auto& rk = keyToRank[key];
             const int pRefs = refCounts[key];
             const bool needDtm = cfg_.want_dtm() || (pRefs > 0);
-            const RouteDecision rd = decide_table_route(s, rk, cfg_, needDtm, pRefs);
+            const RouteDecision rd = choose_generation_route(s, rk, cfg_, needDtm, pRefs);
             if (!rd.feasible) allFeasible = false;
             std::string status;
             if (!rd.feasible) {
                 status = std::string("BLOCKED[") + block_reason_label(rd.blockReason) + "]: " + rd.error;
             } else {
                 if (rd.usedTightDepCache) status += "[TIGHT-CACHE]";
+                if (rd.repDtmPackedBytes) status += "[PACKED-DTM]";
                 if (rd.backend == SolverMode::PawnSlice && rd.sliceBitmapLayers > 0) {
                     status += "[SLICE-BM:" + std::to_string(rd.sliceBitmapLayers) + "/" +
                               std::to_string(rd.sliceBitmapLayers + rd.sliceBucketLayers) + "]";
@@ -5849,14 +6243,22 @@ int Generator::generate_batch(const std::vector<std::string>& names) {
         return allFeasible ? (int)(skippedTargetCount + scheduled.size()) : 0;
     }
 
+    bool explicitSmallJobs = false;
     int tableJobs = 1;
+    uint64_t smallTableLimit = 100000ull; // default: batch <= 100K tiny tables (1 thread/table; ThreadPool is singleton)
     if (const char* value = std::getenv("XQ_SMALL_TABLE_JOBS")) {
         const long requested = std::strtol(value, nullptr, 10);
         tableJobs = int(std::clamp(requested, 1L, long(std::max(1, std::min(cfg_.threads, 8)))));
+        smallTableLimit = 10000000ull; // explicit override retains up to 10M limit
+        explicitSmallJobs = true;
+    } else if (cfg_.threads >= 4 && cfg_.hashMB >= 1024 &&
+               (cfg_.mode == SolverMode::Auto || cfg_.mode == SolverMode::Compact)) {
+        tableJobs = std::min(4, cfg_.threads / 2);
     }
     if (keepMainWdl_ || cfg_.depRamMB || cfg_.depLruMB || cfg_.tmpLimitMB ||
         std::getenv("XQ_DUMP_DTC") || std::getenv("XQ_DUMP_DTM")) tableJobs = 1;
     tableJobs = int(std::min<uint64_t>(tableJobs, std::max<uint64_t>(1, cfg_.hashMB / 256)));
+    const size_t minBatchSize = explicitSmallJobs ? 2 : std::min<size_t>(size_t(std::max(2, tableJobs)), 3);
 
     int written = (int)skippedTargetCount;
     size_t idx = 0;
@@ -5869,7 +6271,7 @@ int Generator::generate_batch(const std::vector<std::string>& names) {
         for (size_t i = idx; tableJobs > 1 && i < scheduled.size() && batch.size() < size_t(tableJobs); ++i) {
             const uint64_t key = scheduled[i];
             const auto& rank = keyToRank.at(key);
-            if (rank.logicalEntryCount > 10000000 || (cfg_.mode != SolverMode::Auto &&
+            if (rank.logicalEntryCount > smallTableLimit || (cfg_.mode != SolverMode::Auto &&
                 cfg_.mode != SolverMode::Compact)) break;
             SmallTask task{key, {}};
             bool allReady = true;
@@ -5883,7 +6285,7 @@ int Generator::generate_batch(const std::vector<std::string>& names) {
         }
         const uint64_t residentMiB = (deps_.ram_used_bytes() + deps_.lru_budget_bytes() + (1ull << 20) - 1) >> 20;
         const uint64_t batchBudget = cfg_.hashMB > residentMiB ? cfg_.hashMB - residentMiB : 0;
-        if (batch.size() < 2 || batchBudget / batch.size() < 256) {
+        if (batch.size() < minBatchSize || batchBudget / batch.size() < 256) {
             const uint64_t key = scheduled[idx];
             const auto& sig = keyToSig.at(key);
             if (!generate_one(sig, sig.red == sig.black, refCounts.at(key), idx + 1, scheduled.size())) return 0;
@@ -5893,24 +6295,33 @@ int Generator::generate_batch(const std::vector<std::string>& names) {
             continue;
         }
         if (prof_enabled()) std::fprintf(stderr, "[prof] small-batch %zu tables\n", batch.size());
+        // Ensure parent tmpDir exists before creating per-job subdirectories.
+#ifdef _WIN32
+        CreateDirectoryA(cfg_.tmpDir.c_str(), nullptr);
+#else
+        mkdir(cfg_.tmpDir.c_str(), 0700);
+#endif
         GenConfig workerCfg = cfg_;
         workerCfg.mode = SolverMode::Compact;
         workerCfg.threads = 1;
         workerCfg.hashMB = batchBudget / batch.size();
         std::vector<std::vector<std::string>> batchErrors(batch.size());
-        fast_parallel_for(0, batch.size(), 1, int(batch.size()), [&](uint64_t lo, uint64_t hi) {
-            for (size_t i = size_t(lo); i < hi; ++i) {
+        std::vector<std::thread> jobThreads;
+        jobThreads.reserve(batch.size());
+        for (size_t i = 0; i < batch.size(); ++i) {
+            jobThreads.emplace_back([&, i]() {
                 const auto& task = batch[i];
                 const auto& sig = keyToSig.at(task.key);
                 const std::string name = material_name(sig);
                 GenConfig localCfg = workerCfg;
                 localCfg.tmpDir += "/job_" + name;
 #ifdef _WIN32
-                const bool created = CreateDirectoryA(localCfg.tmpDir.c_str(), nullptr) != 0;
+                const bool created = (CreateDirectoryA(localCfg.tmpDir.c_str(), nullptr) != 0) ||
+                                     (GetLastError() == ERROR_ALREADY_EXISTS);
 #else
-                const bool created = mkdir(localCfg.tmpDir.c_str(), 0700) == 0;
+                const bool created = (mkdir(localCfg.tmpDir.c_str(), 0700) == 0) || (errno == EEXIST);
 #endif
-                if (!created) { batchErrors[i].push_back("cannot create job directory for " + name); continue; }
+                if (!created) { batchErrors[i].push_back("cannot create job directory for " + name); return; }
                 {
                     Generator worker(localCfg);
                     for (const auto& child : task.deps) worker.deps_.register_disk_path(child.first, child.second);
@@ -5925,8 +6336,9 @@ int Generator::generate_batch(const std::vector<std::string>& names) {
 #else
                 rmdir(localCfg.tmpDir.c_str());
 #endif
-            }
-        });
+            });
+        }
+        for (auto& th : jobThreads) th.join();
         for (size_t i = 0; i < batch.size(); ++i) {
             const auto key = batch[i].key;
             const auto& sig = keyToSig.at(key);
@@ -5957,7 +6369,7 @@ bool Generator::generate_one(const MaterialSignature& sigCanonical, bool symmetr
     std::string err;
 
     const bool reqNeedDtm = cfg_.want_dtm() || (parentRefs > 0);
-    const RouteDecision rd = decide_table_route(sigCanonical, *rank, cfg_, reqNeedDtm, parentRefs);
+    const RouteDecision rd = choose_generation_route(sigCanonical, *rank, cfg_, reqNeedDtm, parentRefs);
     if (!rd.feasible) {
         error(rd.error);
         return false;
@@ -5973,6 +6385,8 @@ bool Generator::generate_one(const MaterialSignature& sigCanonical, bool symmetr
 
     GenConfig tableCfg = cfg_;
     tableCfg.saveDtm = rd.effectiveNeedDtm ? SaveDtmMode::On : SaveDtmMode::Off;
+    tableCfg.repDtmPackedBytes = rd.repDtmPackedBytes;
+    tableCfg.selectedSolveBudget = rd.solveBudgetBytes;
     if (rd.usedTightDepCache && tableCfg.depRamMB == 0 && tableCfg.depLruMB == 0) {
         // Propagate the per-table tight dep-cache budget so PawnSlice/Bitmap/External
         // recompute the exact same solveBudget that decide_table_route approved.
@@ -5993,6 +6407,9 @@ bool Generator::generate_one(const MaterialSignature& sigCanonical, bool symmetr
                      (unsigned long long)(rd.depLruBytes >> 20));
         std::fflush(stderr);
     }
+    if (rd.repDtmPackedBytes && prof_enabled())
+        std::fprintf(stderr, "[prof] measured packed DTM %llu bytes for %s\n",
+                     (unsigned long long)rd.repDtmPackedBytes, name.c_str());
     prof_mark("table:setup");
 
     bool ok = false;

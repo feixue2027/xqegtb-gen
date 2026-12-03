@@ -59,7 +59,7 @@ PawnSlicePlan plan_pawn_slicer(const MaterialSignature& sig,
                                uint64_t totalHashBytes,
                                bool needDtm,
                                bool forceSliceBitmap,
-                               bool packInvalidDist);
+                               bool packInvalidDist, uint64_t packedDistanceBytes = 0);
 
 // Run the Pawn Slicer backend for `sig`. Writes `.lzw`, `.lzdtc` (if saveDtc),
 // `.lzdtm`, `.info` and registers the finished table in `deps`.

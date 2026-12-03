@@ -6,6 +6,7 @@
 #include "rank.h"
 #include "retro_common.h"
 #include "thread_pool.h"
+#include "position_rank.h"
 
 #include <atomic>
 #include <cstdint>
@@ -41,9 +42,13 @@ struct DepTable {
     LargeBuf<uint16_t> ram[2];
     LargeBuf<uint8_t> ram8[2];
     bool narrow = false;
+    bool sparse = false;
+    PositionRank sparseRank[2];
     bool wdlOnly = false;
 
     uint64_t ram_bytes() const {
+        if (sparse) return sparseRank[0].bytes() + sparseRank[1].bytes() +
+            sizeof(uint16_t) * (ram[0].size() + ram[1].size());
         return (symmetric ? 1u : 2u) * (wdlOnly ? (count + 3) / 4 : count * (narrow ? 1u : 2u));
     }
     static bool encode_narrow(uint16_t word, uint8_t& out) {
@@ -56,18 +61,22 @@ struct DepTable {
         return word == 0xFFFFu ? 3 : (!word ? 0 : ((word & kWin) ? 2 : 1));
     }
     uint16_t ram_entry(int stream, uint64_t index) const {
-        if (wdlOnly) {
-            constexpr uint16_t words[] = {0, 1, kWin | 2, 0xFFFFu};
-            return words[(ram8[stream][index / 4] >> (2 * (index % 4))) & 3u];
+        if (!(narrow | sparse | wdlOnly)) return ram[stream][index];
+        if (narrow) {
+            const uint8_t word = ram8[stream][index];
+            return word == 0x80u ? 0xFFFFu : uint16_t((word & 0x7Fu) | ((word & 0x80u) << 4));
         }
-        if (!narrow) return ram[stream][index];
-        const uint8_t word = ram8[stream][index];
-        return word == 0x80u ? 0xFFFFu : uint16_t((word & 0x7Fu) | ((word & 0x80u) << 4));
+        if (sparse) {
+            const auto slot = sparseRank[stream].slot(index);
+            return slot == UINT64_MAX ? 0u : ram[stream][slot];
+        }
+        constexpr uint16_t words[] = {0, 1, kWin | 2, 0xFFFFu};
+        return words[(ram8[stream][index / 4] >> (2 * (index % 4))) & 3u];
     }
     void prefetch_entry(int stream, uint64_t index) const {
         if (wdlOnly) prefetch_r(&ram8[stream][index / 4]);
         else if (narrow) prefetch_r(&ram8[stream][index]);
-        else prefetch_r(&ram[stream][index]);
+        else if (!sparse) prefetch_r(&ram[stream][index]);
     }
 
     // Backing 2: LZ4-chunked temp file (`tmp/dep_<NAME>.lz4`) served via DepStore LRU.

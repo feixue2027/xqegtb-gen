@@ -3244,7 +3244,7 @@ PawnSlicePlan plan_pawn_slicer(const MaterialSignature& sig,
                                uint64_t totalHashBytes,
                                bool needDtm,
                                bool forceSliceBitmap,
-                               bool packInvalidDist) {
+                               bool packInvalidDist, uint64_t packedDistanceBytes) {
     PawnSlicePlan plan;
     if (!can_pawn_slice(sig)) return plan;
 
@@ -3337,7 +3337,7 @@ PawnSlicePlan plan_pawn_slicer(const MaterialSignature& sig,
 
     // Repetition-rule tables with DTM still run Phase 2 global repetition DTM.
     if (repRules && needDtm) {
-        const uint64_t repDtmBytes = calc_rep_dtm_ram_bytes(count, sym);
+        const uint64_t repDtmBytes = calc_rep_dtm_route_bytes(count, sym, packedDistanceBytes);
         minReqRam = std::max(minReqRam, repDtmBytes);
         peakSolveRam = std::max(peakSolveRam, repDtmBytes);
     }
@@ -3357,7 +3357,7 @@ PawnSlicePlan plan_pawn_slicer(const MaterialSignature& sig,
     if (!plan.feasible) {
         const uint64_t needMiB = (minReqRam + (1ull << 20) - 1ull) >> 20;
         const uint64_t budMiB = solveBudgetBytes >> 20;
-        if (repRules && needDtm && calc_rep_dtm_ram_bytes(count, sym) > solveBudgetBytes) {
+        if (repRules && needDtm && calc_rep_dtm_route_bytes(count, sym, packedDistanceBytes) > solveBudgetBytes) {
             plan.reason = "Phase 2 repetition-rule DTM requires ~" + std::to_string(needMiB) +
                           " MiB RAM (exceeds solve budget " + std::to_string(budMiB) + " MiB)";
         } else {
@@ -3387,9 +3387,10 @@ bool run_pawn_slicer(const MaterialSignature& sig, const RankConfig& cfg,
     // Fail fast BEFORE spending hours slicing if per-layer peak or Phase 2 global
     // repetition-rule DTM cannot fit inside the calibrated solve budget!
     const uint64_t totalBytes = genCfg.hashMB * (1024ull * 1024ull);
-    const uint64_t solveBudget = calc_table_solve_budget(genCfg, calc_direct_deps_ram_bytes(sig));
+    const uint64_t solveBudget = genCfg.selectedSolveBudget ? genCfg.selectedSolveBudget
+        : calc_table_solve_budget(genCfg, calc_direct_deps_ram_bytes(sig));
     const PawnSlicePlan prePlan = plan_pawn_slicer(sig, cfg, solveBudget, totalBytes,
-                                                   needDtm, genCfg.sliceBitmap, genCfg.packInvalidDist);
+                                                   needDtm, genCfg.sliceBitmap, genCfg.packInvalidDist, genCfg.repDtmPackedBytes);
     if (!prePlan.feasible) {
         const uint64_t minHashMB = calc_min_hash_mb_for_solve(prePlan.minRequiredRamBytes);
         errOut = "pawn slice backend: " + name + " " + prePlan.reason +
@@ -3882,12 +3883,6 @@ bool run_pawn_slicer(const MaterialSignature& sig, const RankConfig& cfg,
             gValid[1].reset();
         }
 
-        LargeBuf<uint16_t> dtm[2];
-        for (int s = 0; s < kStreams; ++s) {
-            if (!dtm[s].allocate((size_t)count, true)) {
-                errOut = "OOM pawn slice repetition DTM: " + name; return false;
-            }
-        }
         auto fastCap = [&](uint8_t piece, int childStream,
                            const RetroLayout::Position& pos, int from, int to) -> uint16_t {
             const auto& ct = capTargets[piece];
@@ -3902,116 +3897,12 @@ bool run_pawn_slicer(const MaterialSignature& sig, const RankConfig& cfg,
         auto wdlClassFn = [&](int s, uint64_t i) -> uint8_t {
             return (uint8_t)((gWdl[s][i >> 2] >> ((i & 3) * 2)) & 3u);
         };
-
-        const uint64_t bmBytes = (count + 7) / 8;
-        const uint64_t stage5TableBytes =
-            count * sizeof(uint16_t) * kStreams +
-            ((count + 3) / 4) * kStreams +
-            (foldedValid ? 0ull : bmBytes * kStreams) +
-            bmBytes * (uint64_t)(kStreams + 2);
-        const uint64_t remDegBudget = calc_rep_dtm_remdeg_budget(
-            solveBudget, totalBytes, deps.ram_used_bytes(), stage5TableBytes);
-        if (!seed_repetition_dtm_from_wdl_fn(dtmLayout, isValidFn, wdlClassFn, dtm, sym,
-                                             genCfg.thinkDoubleChase, fastCap, dtmThreads, remDegBudget)) {
-            errOut = "pawn slice repetition DTM seed failed: " + name; return false;
-        }
-        gWdl[0].reset(); gWdl[1].reset();
-        prof_mark("slice:dtm-seed");
-
-        uint16_t* dtmPtrs[2] = {dtm[0].data(), sym ? nullptr : dtm[1].data()};
-        if (!refine_repetition_dtm_fast(dtmLayout, dtmPtrs, sym, genCfg.thinkDoubleChase, fastCap, dtmThreads)) {
-            errOut = "pawn slice repetition DTM refine failed: " + name; return false;
-        }
-        prof_mark("slice:dtm-ref");
-
-        if (!foldedValid) {
-            fast_parallel_for(0, count, 4096, dtmThreads, [&](uint64_t lo, uint64_t hi) {
-                for (int s = 0; s < kStreams; ++s)
-                    for (uint64_t i = lo; i < hi; ++i)
-                        dtm[s][i] = bm_get(gValid[s].data(), i) ? (dtm[s][i] & (kDtmWin | kDtmPly)) : 0u;
-            });
-        }
-
-        StatBlock dtmStat;
-        for (int s = 0; s < 2; ++s) {
-            struct Partial { uint64_t lw = 0, norm = 0, zero = 0, inv = 0; uint16_t maxD = 0; uint64_t maxIdx = 0; };
-            std::vector<Partial> parts(dtmThreads);
-            const uint64_t nChunks = (count + 4095) / 4096;
-            std::atomic<uint64_t> next{0};
-            const bool deriveFlip = sym && s == 1;
-            const uint8_t* vArr = foldedValid ? nullptr : gValid[deriveFlip ? 0 : s].data();
-            const uint16_t* dArr = dtm[deriveFlip ? 0 : s].data();
-            parallel_workers(dtmThreads, [&](int tid) {
-                auto& P = parts[tid];
-                for (uint64_t c; (c = next.fetch_add(1, std::memory_order_relaxed)) < nChunks;) {
-                    const uint64_t lo = c * 4096;
-                    const uint64_t hi = std::min(count, lo + 4096);
-                    for (uint64_t i = lo; i < hi; ++i) {
-                        const uint64_t src = deriveFlip ? dtmLayout.flip_index(i) : i;
-                        const uint16_t raw = dArr[src];
-                        if (foldedValid ? (raw == 0xFFFFu) : !bm_get(vArr, src)) { ++P.inv; continue; }
-                        const uint16_t cv = foldedValid ? (raw & (kDtmWin | kDtmPly)) : raw;
-                        if (cv == 0) { ++P.zero; continue; }
-                        const uint16_t d = (uint16_t)(cv & 0x7FFu);
-                        if (cv & 0x800u) {
-                            ++P.lw;
-                            if (d > P.maxD || (d == P.maxD && i < P.maxIdx)) { P.maxD = d; P.maxIdx = i; }
-                        } else ++P.norm;
-                    }
-                }
-            });
-            uint16_t maxD = 0; uint64_t maxIdx = 0;
-            for (const auto& P : parts) {
-                dtmStat.longwinCount[s] += P.lw; dtmStat.normalCount[s] += P.norm;
-                dtmStat.zeroCount[s] += P.zero; dtmStat.invalidCount[s] += P.inv;
-                if (P.maxD > maxD || (P.maxD == maxD && P.maxD > 0 && P.maxIdx < maxIdx)) {
-                    maxD = P.maxD; maxIdx = P.maxIdx;
-                }
-            }
-            dtmStat.maxDistance[s] = maxD;
-            dtmStat.maxIdx[s] = maxIdx;
-            if (maxD) {
-                RetroLayout::Position p; dtmLayout.decode<false>(maxIdx, p);
-                dtmStat.text[s] = format_info_board_text(p.board, s);
-            }
-        }
-        if (foldedValid) {
-            fast_parallel_for(0, count, 4096, dtmThreads, [&](uint64_t lo, uint64_t hi) {
-                for (int s = 0; s < kStreams; ++s)
-                    for (uint64_t i = lo; i < hi; ++i)
-                        dtm[s][i] = (dtm[s][i] == 0xFFFFu) ? 0u : (dtm[s][i] & (kDtmWin | kDtmPly));
-            });
-        } else if (!genCfg.packInvalidDist) {
-            gValid[0].reset(); gValid[1].reset();
-        }
-
-        const std::string dtmPath = "dtm/" + name + ".lzdtm";
-        bool dtmEmpty[2] = {true, true};
-        for (unsigned s = 0; s < streamCount; ++s) {
-            const uint16_t* p = dtm[s].data();
-            for (uint64_t i = 0; i < count; ++i) if (p[i]) { dtmEmpty[s] = false; break; }
-        }
-        constexpr size_t kLzdtBlock = 0x100000;
-        const uint64_t liveRepDtmBytes = deps.ram_used_bytes()
-            + count * sizeof(uint16_t) * kStreams
-            + (gValid[0].empty() ? 0ull : ((count + 7) / 8) * kStreams);
-        const uint64_t repDtmCompBudget = calc_compress_mem_budget(totalBytes, liveRepDtmBytes);
-        if (!write_lzdt_stream(
-                dtmPath, 0xC7B382A6u, count, streamCount, dtmEmpty,
-                [&](unsigned s, uint32_t b, uint8_t* dst, size_t len) {
-                    const uint8_t* base = reinterpret_cast<const uint8_t*>(dtm[s].data());
-                    std::memcpy(dst, base + uint64_t(b) * kLzdtBlock, len);
-                },
-                auxKey, genCfg.threads, 0,
-                make_valid_prod(), genCfg.packInvalidDist ? &u16Strides : nullptr,
-                repDtmCompBudget) ||
-            !write_file_simple("dtm/" + name + ".info", build_stat_block(dtmStat))) {
-            errOut = "pawn slice rep write .lzdtm failed: " + name; return false;
-        }
-        gValid[0].reset(); gValid[1].reset();
-        deps.register_disk_path(pack_material_key(sig), dtmPath);
-        deps.store_from_ram(sig, sym, cfg, dtm, parentRefs, genCfg.threads);
-        return true;
+        const bool ok = finish_repetition_dtm(dtmLayout, sig, genCfg, deps, parentRefs, solveBudget, dtmThreads,
+            isValidFn, wdlClassFn, fastCap, [&] {
+                for (auto& plane : gValid) plane.reset();
+                for (auto& plane : gWdl) plane.reset();
+            }, errOut);
+        return ok;
     }
 
     // Pass 2 (Non-Repetition Tables): DTM stats + stream `.lzdtm`

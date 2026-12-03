@@ -269,6 +269,68 @@ struct FastDiv {
 // MinGW-w64 winpthreads condvar overhead and lost-wakeup bugs.
 // Safe for nested calls (nested parallel calls fall back to inline execution).
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Persistent thread pool (Windows SRWLock + ConditionVariable, or std::mutex)
+// with Windows >64-core Processor Group binding & multi-socket NUMA support.
+// ---------------------------------------------------------------------------
+#ifdef _WIN32
+struct WinProcessorGroups {
+    struct GroupInfo {
+        uint16_t group = 0;
+        uint32_t count = 0;
+        uint64_t mask = 0;
+    };
+    using FnGroupCount = WORD(WINAPI*)();
+    using FnProcCount = DWORD(WINAPI*)(WORD);
+    using FnSetGroupAff = BOOL(WINAPI*)(HANDLE, const void*, void*);
+
+    struct GroupAffinityCompat {
+        uintptr_t Mask;
+        WORD Group;
+        WORD Reserved[3];
+    };
+
+    std::vector<GroupInfo> groups;
+    uint32_t totalProcs = 0;
+    FnSetGroupAff setGroupAffinity = nullptr;
+
+    WinProcessorGroups() {
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        if (!k32) return;
+        auto getGrpCnt = reinterpret_cast<FnGroupCount>(GetProcAddress(k32, "GetActiveProcessorGroupCount"));
+        auto getProcCnt = reinterpret_cast<FnProcCount>(GetProcAddress(k32, "GetActiveProcessorCount"));
+        setGroupAffinity = reinterpret_cast<FnSetGroupAff>(GetProcAddress(k32, "SetThreadGroupAffinity"));
+        if (!getGrpCnt || !getProcCnt || !setGroupAffinity) return;
+        const WORD nGrp = getGrpCnt();
+        if (nGrp <= 1) return;
+        for (WORD g = 0; g < nGrp; ++g) {
+            const DWORD cnt = getProcCnt(g);
+            if (cnt == 0) continue;
+            const uint64_t mask = (cnt >= 64) ? ~uint64_t(0) : ((uint64_t(1) << cnt) - 1ull);
+            groups.push_back({g, (uint32_t)cnt, mask});
+            totalProcs += (uint32_t)cnt;
+        }
+    }
+
+    static const WinProcessorGroups& instance() {
+        static const WinProcessorGroups info;
+        return info;
+    }
+
+    bool multi_group() const { return groups.size() > 1 && setGroupAffinity != nullptr; }
+
+    void bind_worker(int tid) const {
+        if (!multi_group() || totalProcs == 0) return;
+        // Round-robin across processor groups so workers span all sockets/NUMA nodes evenly.
+        const auto& g = groups[(size_t)tid % groups.size()];
+        GroupAffinityCompat aff{};
+        aff.Mask = (uintptr_t)g.mask;
+        aff.Group = g.group;
+        setGroupAffinity(GetCurrentThread(), &aff, nullptr);
+    }
+};
+#endif
+
 class ThreadPool {
     std::vector<std::thread> workers_;
 #ifdef _WIN32
@@ -294,6 +356,9 @@ class ThreadPool {
             const int tid = (int)workers_.size() + 1;
             const uint64_t initGen = generation_;
             workers_.emplace_back([this, tid, initGen] {
+#ifdef _WIN32
+                WinProcessorGroups::instance().bind_worker(tid);
+#endif
                 uint64_t myGen = initGen;
                 for (;;) {
                     std::function<void(int)> fn;
@@ -459,6 +524,143 @@ inline void parallel_zero_bytes(void* ptr, size_t bytes, int threads = 0) {
 // On non-Windows or heap fallback, large zero-init runs in parallel.
 // ---------------------------------------------------------------------------
 #ifdef _WIN32
+// Reuse OS 2 MiB Large Page chunks across table phases without calling VirtualFree
+// between tables (eliminates Windows physical large-page fragmentation while growing
+// lazily so small runs never commit unnecessary locked RAM).
+class LargePageArena {
+    struct Span { size_t offset; size_t bytes; };
+    struct Chunk {
+        uint8_t* base = nullptr;
+        size_t capacity = 0;
+        std::vector<Span> free;
+    };
+    std::mutex mutex_;
+    std::vector<Chunk> chunks_;
+    size_t lpMin_ = 0;
+    size_t maxBytes_ = 0;
+    size_t committed_ = 0;
+    bool canGrow_ = false;
+    bool initialized_ = false;
+
+    void ensure_init_locked() {
+        if (initialized_) return;
+        initialized_ = true;
+        if (std::getenv("XQ_NO_LARGE_PAGES")) return;
+        lpMin_ = GetLargePageMinimum();
+        if (lpMin_ == 0) return;
+        if (const char* capEnv = std::getenv("XQ_LARGE_PAGE_ARENA_MB")) {
+            const uint64_t mb = std::strtoull(capEnv, nullptr, 10);
+            if (mb > 0 && mb <= (SIZE_MAX >> 20)) maxBytes_ = size_t(mb) << 20;
+        }
+        canGrow_ = true;
+    }
+
+public:
+    static LargePageArena& instance() {
+        static auto* arena = new LargePageArena;
+        return *arena;
+    }
+
+    void set_budget_bytes(size_t bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ensure_init_locked();
+        if (maxBytes_ == 0 && bytes > 0) maxBytes_ = bytes;
+    }
+
+    void* allocate(size_t bytes, bool zeroInit, int zeroThreads) {
+        void* reusedPtr = nullptr;
+        size_t reusedBytes = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ensure_init_locked();
+            if (lpMin_ == 0) return nullptr;
+            if (bytes > SIZE_MAX - (lpMin_ - 1)) return nullptr;
+            const size_t rounded = (bytes + lpMin_ - 1) & ~(lpMin_ - 1);
+
+            // Best-fit search across existing large-page chunks
+            size_t bestChunk = SIZE_MAX, bestIdx = SIZE_MAX, bestLen = SIZE_MAX;
+            for (size_t ci = 0; ci < chunks_.size(); ++ci) {
+                const auto& fl = chunks_[ci].free;
+                for (size_t fi = 0; fi < fl.size(); ++fi) {
+                    if (fl[fi].bytes >= rounded && fl[fi].bytes < bestLen) {
+                        bestLen = fl[fi].bytes;
+                        bestChunk = ci;
+                        bestIdx = fi;
+                    }
+                }
+            }
+            if (bestChunk != SIZE_MAX) {
+                auto& ch = chunks_[bestChunk];
+                auto& sp = ch.free[bestIdx];
+                reusedPtr = ch.base + sp.offset;
+                reusedBytes = bytes;
+                sp.offset += rounded;
+                sp.bytes -= rounded;
+                if (sp.bytes == 0) ch.free.erase(ch.free.begin() + (ptrdiff_t)bestIdx);
+            } else if (canGrow_) {
+                if (maxBytes_ > 0 && (committed_ > maxBytes_ || rounded > maxBytes_ - committed_))
+                    return nullptr;
+                const size_t minChunk = std::max<size_t>(rounded, 16u * 1024u * 1024u);
+                size_t chunkBytes = (maxBytes_ > 0 && minChunk > maxBytes_ - committed_)
+                                        ? rounded : minChunk;
+                chunkBytes = (chunkBytes + lpMin_ - 1) & ~(lpMin_ - 1);
+                void* p = VirtualAlloc(nullptr, chunkBytes,
+                                       MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES,
+                                       PAGE_READWRITE);
+                if (!p && chunkBytes > rounded) {
+                    chunkBytes = rounded;
+                    p = VirtualAlloc(nullptr, chunkBytes,
+                                     MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES,
+                                     PAGE_READWRITE);
+                }
+                if (!p) {
+                    canGrow_ = false;
+                    return nullptr;
+                }
+                Chunk ch;
+                ch.base = static_cast<uint8_t*>(p);
+                ch.capacity = chunkBytes;
+                if (chunkBytes > rounded) ch.free.push_back({rounded, chunkBytes - rounded});
+                chunks_.push_back(std::move(ch));
+                committed_ += chunkBytes;
+                return p; // Brand-new OS large pages are guaranteed zero-initialized!
+            }
+        }
+        if (reusedPtr && zeroInit) {
+            parallel_zero_bytes(reusedPtr, reusedBytes, zeroThreads);
+        }
+        return reusedPtr;
+    }
+
+    bool release(void* ptr, size_t bytes) {
+        if (!ptr) return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (lpMin_ == 0 || chunks_.empty()) return false;
+        const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+        const size_t rounded = (bytes + lpMin_ - 1) & ~(lpMin_ - 1);
+        for (auto& ch : chunks_) {
+            const uintptr_t start = reinterpret_cast<uintptr_t>(ch.base);
+            if (p >= start && p - start < ch.capacity) {
+                const size_t offset = p - start;
+                auto it = std::lower_bound(ch.free.begin(), ch.free.end(), offset,
+                                           [](const Span& span, size_t val) { return span.offset < val; });
+                if (it != ch.free.begin() && (it - 1)->offset + (it - 1)->bytes == offset) {
+                    --it;
+                    it->bytes += rounded;
+                } else {
+                    it = ch.free.insert(it, {offset, rounded});
+                }
+                if (it + 1 != ch.free.end() && it->offset + it->bytes == (it + 1)->offset) {
+                    it->bytes += (it + 1)->bytes;
+                    ch.free.erase(it + 1);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
 // Reuse a reserved Windows address range while returning committed pages
 // immediately when each table phase releases its buffer.
 class LargeBufArena {
@@ -563,7 +765,10 @@ public:
         if (ptr_) {
 #ifdef _WIN32
             if (valloc_) {
-                if (!LargeBufArena::instance().release(ptr_, count_ * sizeof(T))) VirtualFree(ptr_, 0, MEM_RELEASE);
+                if (!LargePageArena::instance().release(ptr_, count_ * sizeof(T)) &&
+                    !LargeBufArena::instance().release(ptr_, count_ * sizeof(T))) {
+                    VirtualFree(ptr_, 0, MEM_RELEASE);
+                }
             }
             else _aligned_free(ptr_);
 #else
@@ -585,33 +790,33 @@ public:
         if (n > SIZE_MAX / sizeof(T)) return false;
         const size_t bytes = n * sizeof(T);
 #ifdef _WIN32
-        static const size_t lpMin = []() -> size_t {
-            if (std::getenv("XQ_NO_LARGE_PAGES")) return 0;
-            return GetLargePageMinimum();
-        }();
-        static std::atomic<bool> lpEnabled{lpMin > 0};
         if (bytes >= 4u * 1024u * 1024u) {
-            if (lpEnabled.load(std::memory_order_relaxed)) {
-                const size_t rounded = (bytes + lpMin - 1) & ~(lpMin - 1);
-                void* p = VirtualAlloc(nullptr, rounded,
-                                       MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES,
-                                       PAGE_READWRITE);
-                if (p) {
-                    // VirtualAlloc memory is guaranteed zero-initialized by the OS.
-                    ptr_ = static_cast<T*>(p);
-                    count_ = n;
-                    valloc_ = true;
-                    return true;
-                }
-                // Privilege not granted; disable further large-page attempts.
-                lpEnabled.store(false, std::memory_order_relaxed);
+            // 1) Try reusable 2 MiB Large Page Arena first (zero fragmentation across tables).
+            if (void* p = LargePageArena::instance().allocate(bytes, zeroInit, zeroThreads)) {
+                ptr_ = static_cast<T*>(p);
+                count_ = n;
+                valloc_ = true;
+                return true;
             }
-            // Standard 4 KiB VirtualAlloc: 64 KiB aligned, OS-guaranteed zero pages
-            // (eliminates single-threaded memset stall), and VirtualFree returns RAM
-            // to the OS immediately between table phases.
+            // 2) Standard 4 KiB VirtualAlloc (or 4K VirtualAlloc arena if XQ_WIN_ARENA=1):
+            // 64 KiB aligned, OS-guaranteed zero pages.
             void* p = LargeBufArena::instance().allocate(bytes);
             if (!p) p = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             if (p) {
+                // On multi-socket (>64-core) Windows systems, parallel first-touch distributes
+                // physical pages across NUMA nodes instead of concentrating them on node 0.
+                static const bool numaInterleave =
+                    WinProcessorGroups::instance().multi_group() ||
+                    (std::getenv("XQ_NUMA_INTERLEAVE") != nullptr);
+                if (numaInterleave && bytes >= (16u << 20)) {
+                    const int t = zeroThreads > 0 ? zeroThreads : ThreadPool::instance().hint_threads();
+                    if (t > 1) {
+                        auto* base = static_cast<uint8_t*>(p);
+                        fast_parallel_for(0, (uint64_t)bytes, 4ull << 20, t, [&](uint64_t lo, uint64_t hi) {
+                            for (uint64_t off = lo; off < hi; off += 4096) base[off] = 0;
+                        });
+                    }
+                }
                 ptr_ = static_cast<T*>(p);
                 count_ = n;
                 valloc_ = true;

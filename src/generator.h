@@ -62,6 +62,9 @@ struct GenConfig {
     std::string tmpDir = "tmp";       // scratch directory for DepStore / Slicer / External
     std::vector<std::string> searchPaths;   // TB_Path entries + cwd defaults
 
+    uint64_t repDtmPackedBytes = 0;   // measured distance storage for the current table
+    uint64_t selectedSolveBudget = 0; // exact budget for the selected route
+
     bool want_dtm() const { return saveDtm != SaveDtmMode::Off; }
 };
 
@@ -69,6 +72,7 @@ struct GenConfig {
 uint64_t calc_compact_ram_bytes(uint64_t count, bool symmetric, bool repRules = false, bool needDtm = true);
 uint64_t calc_bitmap_ram_bytes(uint64_t count, bool symmetric, bool repRules, bool needDtm);
 uint64_t calc_rep_dtm_ram_bytes(uint64_t count, bool symmetric);
+uint64_t calc_rep_dtm_route_bytes(uint64_t count, bool symmetric, uint64_t packedDistanceBytes);
 uint64_t calc_external_tmp_bytes(uint64_t count, bool symmetric, bool repRules);
 uint64_t calc_direct_deps_ram_bytes(const MaterialSignature& sig);
 uint64_t calc_table_solve_budget(const GenConfig& cfg, uint64_t directDepsBytes);
@@ -95,6 +99,7 @@ struct RouteDecision {
     BlockReason blockReason = BlockReason::None;
     uint64_t solveBudgetBytes = 0;
     uint64_t estSolveRamBytes = 0;
+    uint64_t repDtmPackedBytes = 0;
     uint64_t estTmpDiskBytes = 0;
     uint64_t directDepsBytes = 0;
     uint64_t depRamBytes = 0;
@@ -194,6 +199,15 @@ bool refine_repetition_dtm_fast(const RetroLayout& layout,
                                 bool thinkDoubleChase,
                                 const std::function<uint16_t(uint8_t, int, const RetroLayout::Position&, int, int)>& capture,
                                 int threads);
+
+bool finish_repetition_dtm(const RetroLayout& layout, const MaterialSignature& sig,
+                           const GenConfig& cfg, DepStore& deps, int parentRefs,
+                           uint64_t solveBudget, int threads,
+                           const std::function<bool(int, uint64_t)>& isValid,
+                           const std::function<uint8_t(int, uint64_t)>& wdl,
+                           const std::function<uint16_t(uint8_t, int, const RetroLayout::Position&, int, int)>& capture,
+                           const std::function<void()>& releaseWdl,
+                           std::string& error);
 
 class Generator {
 public:

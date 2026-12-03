@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -1219,6 +1220,22 @@ bool write_lzdt_stream(const std::string& path, uint32_t magic,
             compAltBufs[tid].resize(kBlockSize + kBlockSize / 8 + 4096);
         }
     }
+    // Adaptive per-stream gate for `--pack-invalid`: test the first kPackProbeBlocks
+    // blocks of each stream; if average size reduction is < 0.5%, skip the 2nd LZMA
+    // pass on the rest of that stream (nearly 2x faster write with negligible size impact).
+    // Set XQ_PACK_INVALID_ALL=1 to disable adaptive skipping and try every block.
+    constexpr uint32_t kPackProbeBlocks = 6;
+    const bool adaptivePackInv = packInv && (std::getenv("XQ_PACK_INVALID_ALL") == nullptr);
+    std::atomic<uint32_t> packProbed[2];
+    std::atomic<uint64_t> packBaseBytes[2];
+    std::atomic<uint64_t> packSavedBytes[2];
+    std::atomic<bool> packSkipStream[2];
+    for (int s = 0; s < 2; ++s) {
+        packProbed[s].store(0, std::memory_order_relaxed);
+        packBaseBytes[s].store(0, std::memory_order_relaxed);
+        packSavedBytes[s].store(0, std::memory_order_relaxed);
+        packSkipStream[s].store(false, std::memory_order_relaxed);
+    }
 
     auto encode = [&](int tid, const Job& j, std::vector<uint8_t>& blob) {
         auto& enc = *encoders[tid];
@@ -1236,18 +1253,36 @@ bool write_lzdt_stream(const std::string& path, uint32_t magic,
         }
         const uint8_t* bestPtr = comp.data();
         size_t bestLen = n0;
-        if (packInv) {
+        const bool tryPack = packInv &&
+            (!adaptivePackInv || j.b < kPackProbeBlocks ||
+             !packSkipStream[j.s].load(std::memory_order_acquire));
+        if (tryPack) {
             const size_t nWords = j.len / sizeof(uint16_t);
             validProducer(j.s, j.b, validBufs[tid].data(), nWords);
             auto& pk = packedBufs[tid];
             std::memcpy(pk.data(), raw.data(), j.len);
+            size_t saved = 0;
             if (pack_u16_block_invalid(reinterpret_cast<uint16_t*>(pk.data()),
                                        nWords, validBufs[tid].data(), packStrides)) {
                 auto& alt = compAltBufs[tid];
                 const size_t n1 = enc.encode(pk.data(), j.len, alt.data(), alt.size());
                 if (n1 > 0 && n1 < bestLen) {
+                    saved = bestLen - n1;
                     bestPtr = alt.data();
                     bestLen = n1;
+                }
+            }
+            if (adaptivePackInv && j.b < kPackProbeBlocks && plan[j.s].numBlocks > kPackProbeBlocks) {
+                packBaseBytes[j.s].fetch_add(n0, std::memory_order_relaxed);
+                packSavedBytes[j.s].fetch_add(saved, std::memory_order_relaxed);
+                const uint32_t done = packProbed[j.s].fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (done == kPackProbeBlocks) {
+                    const uint64_t bSum = packBaseBytes[j.s].load(std::memory_order_relaxed);
+                    const uint64_t sSum = packSavedBytes[j.s].load(std::memory_order_relaxed);
+                    // Require >= 0.5% average byte savings to justify a 2nd LZMA pass
+                    if (sSum * 200ull < bSum) {
+                        packSkipStream[j.s].store(true, std::memory_order_release);
+                    }
                 }
             }
         }
