@@ -234,6 +234,7 @@ bool DepStore::is_in_ram(uint64_t key) const {
 }
 
 bool DepStore::spill_to_lz4(DepTable& dep, int threads) {
+    if (dep.allZero) return true;
     if (!dep.inRam) return dep.onDisk;
     const unsigned streams = dep.symmetric ? 1u : 2u;
     const std::string path = tmpDir_ + "/dep_" + dep.name + ".lz4";
@@ -344,15 +345,38 @@ void DepStore::ensure_ram_headroom(uint64_t neededBytes, uint64_t protectedKey, 
     }
 }
 
+bool DepStore::store_all_zero(const MaterialSignature& canonSig, bool symmetric,
+                              const RankConfig& cfg, int refCount) {
+    const uint64_t key = pack_material_key(canonSig);
+    if (refCount <= 0) return true;
+    auto dep = std::make_shared<DepTable>();
+    dep->key = key;
+    dep->sig = canonSig;
+    dep->name = material_name(canonSig);
+    dep->symmetric = symmetric;
+    dep->cfg = cfg;
+    dep->count = cfg.logicalEntryCount;
+    dep->refCount = refCount;
+    dep->allZero = true;
+    dep->inRam = true;
+    tables_[key] = std::move(dep);
+    return true;
+}
+
 bool DepStore::store_from_ram(const MaterialSignature& canonSig, bool symmetric,
                               const RankConfig& cfg, LargeBuf<uint16_t> (&dtm)[2],
-                              int refCount, int threads) {
+                              int refCount, int threads, const RamHint& hint) {
     const uint64_t key = pack_material_key(canonSig);
     if (refCount <= 0) {
         // Nobody needs this table as a dependency -> release immediately!
         dtm[0].reset();
         dtm[1].reset();
         return true;
+    }
+    if (hint.known && hint.allZero) {
+        dtm[0].reset();
+        dtm[1].reset();
+        return store_all_zero(canonSig, symmetric, cfg, refCount);
     }
     auto dep = std::make_shared<DepTable>();
     dep->key = key;
@@ -366,12 +390,42 @@ bool DepStore::store_from_ram(const MaterialSignature& canonSig, bool symmetric,
 
     const unsigned streams = symmetric ? 1u : 2u;
     const uint64_t denseBytes = dep->count * sizeof(uint16_t) * streams;
+    const uint64_t narrowBytes = dep->count * streams;
     const uint64_t freeBytes = ramBudgetBytes_ > ramUsedBytes_ ? ramBudgetBytes_ - ramUsedBytes_ : 0;
+    const bool noCompact = (std::getenv("XQ_NO_COMPACT_DEPS") != nullptr);
     const bool forceCompact = (std::getenv("XQ_FORCE_COMPACT_DEPS") != nullptr);
-    const bool wantShrink = forceCompact || (denseBytes > freeBytes) ||
-                            (ramUsedBytes_ + denseBytes > (ramBudgetBytes_ * 3ull) / 4ull);
-    dep->narrow = wantShrink && (dep->count <= freeBytes / streams);
-    if (dep->narrow) {
+    const bool tight = (denseBytes > freeBytes) ||
+                       (ramUsedBytes_ + denseBytes > (ramBudgetBytes_ * 3ull) / 4ull);
+
+    bool trySparse = false;
+    bool tryNarrow = false;
+    if (hint.known) {
+        uint64_t sparseBytes = 0;
+        for (unsigned s = 0; s < streams; ++s)
+            sparseBytes += PositionRank::storage_bytes(dep->count) + sizeof(uint16_t) * hint.nonZero[s];
+        const bool canSparse = (sparseBytes < denseBytes) && (sparseBytes <= freeBytes);
+        const bool canNarrow = hint.canNarrow && (narrowBytes <= freeBytes);
+        if (!noCompact) {
+            if (canSparse && (
+                    (!hint.canNarrow && (tight || forceCompact || sparseBytes * 3ull < denseBytes)) ||
+                    (hint.canNarrow && sparseBytes < narrowBytes &&
+                     (forceCompact || !canNarrow ||
+                      (sparseBytes * 3ull < narrowBytes && sparseBytes <= (32ull << 20)))))) {
+                trySparse = true;
+            } else if (canNarrow) {
+                tryNarrow = true;
+            }
+        } else if (tight) {
+            if (canNarrow) tryNarrow = true;
+            else if (canSparse) trySparse = true;
+        }
+    } else {
+        const bool wantShrink = !noCompact && (forceCompact || tight);
+        tryNarrow = wantShrink && (narrowBytes <= freeBytes);
+        trySparse = wantShrink;
+    }
+
+    if (tryNarrow && !hint.known) {
         std::atomic<bool> ok{true};
         for (unsigned s = 0; s < streams && ok.load(std::memory_order_relaxed); ++s) {
             const uint16_t* src = dtm[s].data();
@@ -386,9 +440,10 @@ bool DepStore::store_from_ram(const MaterialSignature& canonSig, bool symmetric,
                 }
             });
         }
-        dep->narrow = ok.load(std::memory_order_relaxed);
+        tryNarrow = ok.load(std::memory_order_relaxed);
     }
-    if (dep->narrow) {
+    if (tryNarrow) {
+        dep->narrow = true;
         for (unsigned s = 0; s < streams; ++s) {
             if (!dep->ram8[s].allocate(size_t(dep->count), false, threads)) {
                 dep->narrow = false;
@@ -397,7 +452,7 @@ bool DepStore::store_from_ram(const MaterialSignature& canonSig, bool symmetric,
             }
         }
     }
-    if (wantShrink && !dep->narrow && PositionRank::storage_bytes(dep->count) * streams < freeBytes) {
+    if (!dep->narrow && trySparse && PositionRank::storage_bytes(dep->count) * streams < freeBytes) {
         uint64_t sparseBytes = 0;
         dep->sparse = true;
         for (unsigned s = 0; s < streams && dep->sparse; ++s) {
@@ -475,6 +530,11 @@ bool DepStore::store_from_lzdtm_file(const MaterialSignature& canonSig, bool sym
     if (symmetric) dep->symLayout.reset(new RetroLayout(cfg, true, /*buildMoves=*/false));
 
     const unsigned streams = symmetric ? 1u : 2u;
+    LzdtFileMeta quickMeta;
+    if (read_lzdt_meta(lzdtmPath, quickMeta) && quickMeta.mirrorCount == streams &&
+        !quickMeta.stream[0].active && (streams == 1 || !quickMeta.stream[1].active)) {
+        return store_all_zero(canonSig, symmetric, cfg, refCount);
+    }
     const uint64_t bytes = dep->count * sizeof(uint16_t) * streams;
     const bool forceCompact = (std::getenv("XQ_FORCE_COMPACT_DEPS") != nullptr);
     const bool wantShrink = wdlOnly || forceCompact ||
@@ -737,6 +797,7 @@ void DepStore::release_children(const MaterialSignature& parentSig, bool exclusi
 }
 
 uint16_t DepStore::probe(const DepTable& dep, int stream, uint64_t index) {
+    if (dep.allZero) return 0u;
     if (dep.symmetric && stream == 1) {
         index = dep.symLayout->flip_index(index);
         stream = 0;
@@ -747,6 +808,7 @@ uint16_t DepStore::probe(const DepTable& dep, int stream, uint64_t index) {
 }
 
 uint16_t DepStore::probe_board(const DepTable& dep, int stream, bool flipped, const Board& pos) {
+    if (dep.allZero) return 0u;
     uint64_t idx = 0;
     if (flipped) {
         Board m = pos;
@@ -762,6 +824,7 @@ uint16_t DepStore::probe_board(const DepTable& dep, int stream, bool flipped, co
 uint16_t DepStore::probe_capture(const DepTable& dep, int stream, bool flipped,
                                  const RetroLayout& parentLayout,
                                  const RetroLayout::Position& pos, int from, int to) {
+    if (dep.allZero) return 0u;
     uint64_t idx = 0;
     // If symmetric and the final stream would be 1, combine the flip directly!
     const bool finalFlip = flipped ^ (dep.symmetric && ((stream ^ (flipped ? 1 : 0)) == 1));
@@ -776,6 +839,10 @@ uint16_t DepStore::probe_capture(const DepTable& dep, int stream, bool flipped,
 void DepStore::probe_batch(const DepTable& dep, int stream,
                            const uint64_t* indices, uint16_t* results, size_t n) {
     if (n == 0) return;
+    if (dep.allZero) {
+        std::memset(results, 0, n * sizeof(uint16_t));
+        return;
+    }
     if (dep.inRam && !(dep.symmetric && stream == 1)) {
         constexpr size_t lookahead = 16;
         for (size_t i = 0; i < n; ++i) {

@@ -68,6 +68,7 @@ unsigned dtm_loss_candidate(const Board& b, uint16_t parent, const DtmReply* mov
     unsigned longest = 0;
     for (unsigned i = 0; i < n; ++i) longest = std::max(longest, unsigned(moves[i].word & kDtmPly));
     if (!longest || longest + 1 <= (parent & kDtmPly)) return longest;
+    if (!(parent & (kDtmChecking | kDtmChasing))) return longest + 1;
     bool hasCheck = false, hasChase = false;
     ChaseTargets common;
     for (unsigned i = 0; i < n; ++i) {
@@ -91,28 +92,10 @@ unsigned dtm_loss_candidate(const Board& b, uint16_t parent, const DtmReply* mov
 unsigned dtm_win_candidate(const Board& b, int side, uint16_t parent, const DtmReply* moves,
                            unsigned n, bool thinkDoubleChase, bool hasWinningCapture,
                            const DtmQuietLookup& lookup) {
-    unsigned shortest = kDtmPly + 1;
-    for (unsigned i = 0; i < n; ++i) shortest = std::min(shortest, unsigned(moves[i].word & kDtmPly));
-    if (!n) return 0;
-    if (shortest + 1 <= (parent & kDtmPly)) return shortest;
-    bool hasNonCounter = hasWinningCapture;
-    if (thinkDoubleChase && (parent & kDtmChasing) && !hasNonCounter) {
-        for (unsigned i = 0; i < n && !hasNonCounter; ++i)
-            hasNonCounter = !(moves[i].word & kDtmEscaping) || !new_chase_targets(b, moves[i].move);
-    }
-    for (unsigned i = 0; i < n; ++i) {
-        const auto child = moves[i].word;
-        if ((child & kDtmPly) != shortest) continue;
-        if (paired(parent, child, kDtmEvadingCheck, kDtmChecking)) return shortest;
-        if (!paired(parent, child, kDtmEscaping, kDtmChasing) || !escaped_chase_targets(b, moves[i].move)) continue;
-        if (!thinkDoubleChase || !hasNonCounter || !(parent & kDtmChasing) || !(child & kDtmEscaping))
-            return shortest;
-        const auto chased = new_chase_targets(b, moves[i].move);
-        if (!chased || !double_chase_continues(b, side, moves[i].move, lookup, chased)) return shortest;
-    }
-    // A shortest escape which can only continue the double chase doesn't
-    // waive the ply when a non-counter-chase alternative exists.
-    return shortest + 1;
+    return dtm_win_candidate_fast(b, parent, moves, n, thinkDoubleChase, hasWinningCapture,
+        [&](uint32_t escape, ChaseTargets chased) {
+            return double_chase_continues(b, side, escape, lookup, chased);
+        });
 }
 
 } // namespace xq

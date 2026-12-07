@@ -1365,9 +1365,8 @@ bool run_backend_bitmap(const MaterialSignature& sig, const RankConfig& cfg,
                                 if (nOppChase > 0) {
                                     uint32_t legalQuiet[256];
                                     int nQuiet = 0;
-                                    layout.for_each_legal_move(
+                                    layout.for_each_legal_quiet(
                                         p, side,
-                                        [](uint8_t, int, int) {},
                                         [&](uint8_t, uint8_t, int from, int to) {
                                             if (nQuiet < 256) legalQuiet[nQuiet++] = make_move(from, to);
                                         });

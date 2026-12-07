@@ -39,6 +39,7 @@ struct DepTable {
 
     // Backing 1: uncompressed u16 planes in RAM (stream 0; stream 1 only if !symmetric).
     bool inRam = false;
+    bool allZero = false;
     LargeBuf<uint16_t> ram[2];
     LargeBuf<uint8_t> ram8[2];
     bool narrow = false;
@@ -47,6 +48,7 @@ struct DepTable {
     bool wdlOnly = false;
 
     uint64_t ram_bytes() const {
+        if (allZero) return 0;
         if (sparse) return sparseRank[0].bytes() + sparseRank[1].bytes() +
             sizeof(uint16_t) * (ram[0].size() + ram[1].size());
         return (symmetric ? 1u : 2u) * (wdlOnly ? (count + 3) / 4 : count * (narrow ? 1u : 2u));
@@ -61,7 +63,8 @@ struct DepTable {
         return word == 0xFFFFu ? 3 : (!word ? 0 : ((word & kWin) ? 2 : 1));
     }
     uint16_t ram_entry(int stream, uint64_t index) const {
-        if (!(narrow | sparse | wdlOnly)) return ram[stream][index];
+        if (!(narrow | sparse | wdlOnly | allZero)) return ram[stream][index];
+        if (allZero) return 0u;
         if (narrow) {
             const uint8_t word = ram8[stream][index];
             return word == 0x80u ? 0xFFFFu : uint16_t((word & 0x7Fu) | ((word & 0x80u) << 4));
@@ -74,6 +77,7 @@ struct DepTable {
         return words[(ram8[stream][index / 4] >> (2 * (index % 4))) & 3u];
     }
     void prefetch_entry(int stream, uint64_t index) const {
+        if (allZero) return;
         if (wdlOnly) prefetch_r(&ram8[stream][index / 4]);
         else if (narrow) prefetch_r(&ram8[stream][index]);
         else if (!sparse) prefetch_r(&ram[stream][index]);
@@ -134,6 +138,15 @@ public:
                           const BlockReq* reqs, size_t n, uint16_t* results);
 };
 
+// Precomputed statistics from DTM stats pass to choose narrow/sparse/dense
+// without a second full-table pre-scan.
+struct DepRamHint {
+    bool known = false;
+    bool allZero = false;
+    bool canNarrow = false;
+    uint64_t nonZero[2] = {0, 0};
+};
+
 class DepStore {
     std::unordered_map<uint64_t, std::shared_ptr<DepTable>> tables_;
     std::unordered_map<uint64_t, std::string> diskPaths_; // known .lzdtm paths on disk
@@ -170,11 +183,17 @@ public:
     // Ensure a dependency is loaded (from disk `.lzdtm` if not in memory yet).
     const DepTable* ensure_loaded(const MaterialSignature& canonSig, int threads, bool wdlOnly = false);
 
+    using RamHint = DepRamHint;
+
+    // Store a constant-zero (all-draw) table occupying 0 bytes of RAM.
+    bool store_all_zero(const MaterialSignature& canonSig, bool symmetric,
+                        const RankConfig& cfg, int refCount);
+
     // Store a freshly generated table's DTM directly from RAM buffers (takes ownership
     // if kept in RAM, or immediately spills to LZ4 cache if over budget).
     bool store_from_ram(const MaterialSignature& canonSig, bool symmetric,
                         const RankConfig& cfg, LargeBuf<uint16_t> (&dtm)[2],
-                        int refCount, int threads);
+                        int refCount, int threads, const RamHint& hint = {});
 
     // Store a freshly generated table by streaming from its just-written `.lzdtm`
     // (used by Pawn Slicer / Bitmap / External backends that never hold full DTM in RAM).

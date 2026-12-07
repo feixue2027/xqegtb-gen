@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 namespace xq {
@@ -340,8 +341,20 @@ struct RetroLayout {
                             }
                             break;
                         case QR: case QC:
-                            for (int d = 0; d < 4; ++d)
-                                for (int j = 0; j < g.rayLen[to][d]; ++j) step(g.ray[to][d][j], -2);
+                            for (int d = 0; d < 4; ++d) {
+                                const size_t rayStart = gr.reverse.size();
+                                for (int j = 0; j < g.rayLen[to][d]; ++j) {
+                                    const int from = g.ray[to][d][j];
+                                    bool selfHit = false;
+                                    for (int z = 0; z < n; ++z)
+                                        if (squares[z] == from) { selfHit = true; break; }
+                                    if (selfHit) break;
+                                    step(from, -2);
+                                }
+                                const size_t rayEnd = gr.reverse.size();
+                                for (size_t ri = rayStart; ri < rayEnd; ++ri)
+                                    gr.reverse[ri].blocker = (int8_t)(-2 - int(rayEnd - 1 - ri));
+                            }
                             break;
                         case QP: {
                             const int from = to + (side == kRed ? -9 : 9);
@@ -452,10 +465,37 @@ struct RetroLayout {
         return true;
     }
 
+    inline void fill_attackers(Position& p, int attackerSide) const {
+        uint8_t ac = 0;
+        const uint8_t gc = sideGroupCount[attackerSide];
+        for (uint8_t gi = 0; gi < gc; ++gi) {
+            const uint8_t grp = sideGroups[attackerSide][gi];
+            const Group& gr = group[grp];
+            const uint8_t* sqs = gr.sqs[p.rank[grp]].sq;
+            const uint8_t* codes = gr.pieceType;
+            const uint8_t n = gr.pieceCount;
+            for (uint8_t slot = 0; slot < n; ++slot) {
+                const uint8_t t = piece_type(codes[slot]);
+                if (t <= QC || t == QP) p.attackers[attackerSide][ac++] = sqs[slot];
+            }
+        }
+        p.attackCount[attackerSide] = ac;
+    }
+
     // Fast active-piece pseudo-legal move generation directly from Position ranks
     // (visits only 1..5 active pieces of `side` instead of scanning all 90 squares!).
-    template<class Emit>
-    inline void for_each_pseudo_pos(const Position& p, int side, Emit&& emit) const {
+    // Filter: 0 = all moves, 1 = quiet only, 2 = captures only.
+    // If `emit` returns `bool`, returning `false` immediately stops enumeration.
+    template<int Filter = 0, class Emit>
+    inline bool for_each_pseudo_pos(const Position& p, int side, Emit&& emit) const {
+        constexpr bool QuietOnly = (Filter == 1);
+        constexpr bool CapOnly = (Filter == 2);
+        constexpr bool EarlyStop = std::is_same_v<
+            decltype(emit(uint8_t{}, uint8_t{}, 0, 0, uint8_t{}, uint8_t{})), bool>;
+        auto call_emit = [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t t) -> bool {
+            if constexpr (EarlyStop) return emit(grp, slot, from, to, cap, t);
+            else { emit(grp, slot, from, to, cap, t); return true; }
+        };
         const Geo& g = geo();
         const uint8_t* sqArr = p.board.sq;
         const uint8_t gc = sideGroupCount[side];
@@ -474,7 +514,13 @@ struct RetroLayout {
                     for (int i = 0; i < cnt; ++i) {
                         const int to = adj[i];
                         const uint8_t cap = sqArr[to];
-                        if (cap == 0 || side_of(cap) != side) emit(grp, slot, from, to, cap, t);
+                        if constexpr (QuietOnly) {
+                            if (cap == 0 && !call_emit(grp, slot, from, to, 0, t)) return false;
+                        } else if constexpr (CapOnly) {
+                            if (cap != 0 && side_of(cap) != side && !call_emit(grp, slot, from, to, cap, t)) return false;
+                        } else {
+                            if ((cap == 0 || side_of(cap) != side) && !call_emit(grp, slot, from, to, cap, t)) return false;
+                        }
                     }
                     break;
                 }
@@ -484,7 +530,13 @@ struct RetroLayout {
                     for (int i = 0; i < cnt; ++i) {
                         const int to = adj[i];
                         const uint8_t cap = sqArr[to];
-                        if (cap == 0 || side_of(cap) != side) emit(grp, slot, from, to, cap, t);
+                        if constexpr (QuietOnly) {
+                            if (cap == 0 && !call_emit(grp, slot, from, to, 0, t)) return false;
+                        } else if constexpr (CapOnly) {
+                            if (cap != 0 && side_of(cap) != side && !call_emit(grp, slot, from, to, cap, t)) return false;
+                        } else {
+                            if ((cap == 0 || side_of(cap) != side) && !call_emit(grp, slot, from, to, cap, t)) return false;
+                        }
                     }
                     break;
                 }
@@ -496,7 +548,13 @@ struct RetroLayout {
                         if (!g.bishopTargetOk[side][to]) continue;
                         if (sqArr[bs[i].eye] != 0) continue;
                         const uint8_t cap = sqArr[to];
-                        if (cap == 0 || side_of(cap) != side) emit(grp, slot, from, to, cap, t);
+                        if constexpr (QuietOnly) {
+                            if (cap == 0 && !call_emit(grp, slot, from, to, 0, t)) return false;
+                        } else if constexpr (CapOnly) {
+                            if (cap != 0 && side_of(cap) != side && !call_emit(grp, slot, from, to, cap, t)) return false;
+                        } else {
+                            if ((cap == 0 || side_of(cap) != side) && !call_emit(grp, slot, from, to, cap, t)) return false;
+                        }
                     }
                     break;
                 }
@@ -507,7 +565,13 @@ struct RetroLayout {
                         if (sqArr[ks[i].leg] != 0) continue;
                         const int to = ks[i].to;
                         const uint8_t cap = sqArr[to];
-                        if (cap == 0 || side_of(cap) != side) emit(grp, slot, from, to, cap, t);
+                        if constexpr (QuietOnly) {
+                            if (cap == 0 && !call_emit(grp, slot, from, to, 0, t)) return false;
+                        } else if constexpr (CapOnly) {
+                            if (cap != 0 && side_of(cap) != side && !call_emit(grp, slot, from, to, cap, t)) return false;
+                        } else {
+                            if ((cap == 0 || side_of(cap) != side) && !call_emit(grp, slot, from, to, cap, t)) return false;
+                        }
                     }
                     break;
                 }
@@ -518,8 +582,15 @@ struct RetroLayout {
                         for (int k = 0; k < len; ++k) {
                             const int to = ray[k];
                             const uint8_t cap = sqArr[to];
-                            if (cap == 0) { emit(grp, slot, from, to, 0, t); continue; }
-                            if (side_of(cap) != side) emit(grp, slot, from, to, cap, t);
+                            if (cap == 0) {
+                                if constexpr (!CapOnly) {
+                                    if (!call_emit(grp, slot, from, to, 0, t)) return false;
+                                }
+                                continue;
+                            }
+                            if constexpr (!QuietOnly) {
+                                if (side_of(cap) != side && !call_emit(grp, slot, from, to, cap, t)) return false;
+                            }
                             break;
                         }
                     }
@@ -534,10 +605,16 @@ struct RetroLayout {
                             const int to = ray[k];
                             const uint8_t cap = sqArr[to];
                             if (!jumped) {
-                                if (cap == 0) { emit(grp, slot, from, to, 0, t); continue; }
+                                if (cap == 0) {
+                                    if constexpr (!CapOnly) {
+                                        if (!call_emit(grp, slot, from, to, 0, t)) return false;
+                                    }
+                                    continue;
+                                }
+                                if constexpr (QuietOnly) break;
                                 jumped = true;
                             } else if (cap != 0) {
-                                if (side_of(cap) != side) emit(grp, slot, from, to, cap, t);
+                                if (side_of(cap) != side && !call_emit(grp, slot, from, to, cap, t)) return false;
                                 break;
                             }
                         }
@@ -548,19 +625,37 @@ struct RetroLayout {
                     const int fwd = g.pawnFwd[side][from];
                     if (fwd >= 0) {
                         const uint8_t cap = sqArr[fwd];
-                        if (cap == 0 || side_of(cap) != side) emit(grp, slot, from, fwd, cap, t);
+                        if constexpr (QuietOnly) {
+                            if (cap == 0 && !call_emit(grp, slot, from, fwd, 0, t)) return false;
+                        } else if constexpr (CapOnly) {
+                            if (cap != 0 && side_of(cap) != side && !call_emit(grp, slot, from, fwd, cap, t)) return false;
+                        } else {
+                            if ((cap == 0 || side_of(cap) != side) && !call_emit(grp, slot, from, fwd, cap, t)) return false;
+                        }
                     }
                     if (g.pawnCrossed[side][from]) {
                         const int f = file_of(from);
                         if (f > 0) {
                             const int to = from - 1;
                             const uint8_t cap = sqArr[to];
-                            if (cap == 0 || side_of(cap) != side) emit(grp, slot, from, to, cap, t);
+                            if constexpr (QuietOnly) {
+                                if (cap == 0 && !call_emit(grp, slot, from, to, 0, t)) return false;
+                            } else if constexpr (CapOnly) {
+                                if (cap != 0 && side_of(cap) != side && !call_emit(grp, slot, from, to, cap, t)) return false;
+                            } else {
+                                if ((cap == 0 || side_of(cap) != side) && !call_emit(grp, slot, from, to, cap, t)) return false;
+                            }
                         }
                         if (f < 8) {
                             const int to = from + 1;
                             const uint8_t cap = sqArr[to];
-                            if (cap == 0 || side_of(cap) != side) emit(grp, slot, from, to, cap, t);
+                            if constexpr (QuietOnly) {
+                                if (cap == 0 && !call_emit(grp, slot, from, to, 0, t)) return false;
+                            } else if constexpr (CapOnly) {
+                                if (cap != 0 && side_of(cap) != side && !call_emit(grp, slot, from, to, cap, t)) return false;
+                            } else {
+                                if ((cap == 0 || side_of(cap) != side) && !call_emit(grp, slot, from, to, cap, t)) return false;
+                            }
                         }
                     }
                     break;
@@ -568,6 +663,41 @@ struct RetroLayout {
                 default: break;
                 }
             }
+        }
+        return true;
+    }
+
+    // Quiet-only pseudo-legal enumerator (skips all captures and post-screen cannon rays;
+    // supports bool-returning callbacks for immediate early-exit).
+    template<class Emit>
+    inline bool for_each_pseudo_quiet_pos(const Position& p, int side, Emit&& emit) const {
+        constexpr bool EarlyStop = std::is_same_v<
+            decltype(emit(uint8_t{}, uint8_t{}, 0, 0)), bool>;
+        if constexpr (EarlyStop) {
+            return for_each_pseudo_pos<1>(p, side, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t, uint8_t) -> bool {
+                return emit(grp, slot, from, to);
+            });
+        } else {
+            return for_each_pseudo_pos<1>(p, side, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t, uint8_t) {
+                emit(grp, slot, from, to);
+            });
+        }
+    }
+
+    // Capture-only pseudo-legal enumerator (skips all empty squares;
+    // supports bool-returning callbacks for immediate early-exit).
+    template<class Emit>
+    inline bool for_each_pseudo_cap_pos(const Position& p, int side, Emit&& emit) const {
+        constexpr bool EarlyStop = std::is_same_v<
+            decltype(emit(0, 0, uint8_t{}, uint8_t{})), bool>;
+        if constexpr (EarlyStop) {
+            return for_each_pseudo_pos<2>(p, side, [&](uint8_t, uint8_t, int from, int to, uint8_t cap, uint8_t t) -> bool {
+                return emit(from, to, cap, t);
+            });
+        } else {
+            return for_each_pseudo_pos<2>(p, side, [&](uint8_t, uint8_t, int from, int to, uint8_t cap, uint8_t t) {
+                emit(from, to, cap, t);
+            });
         }
     }
 
@@ -680,18 +810,64 @@ struct RetroLayout {
 
     // Legal move enumerator directly from decoded Position `p` (with attackers populated):
     // zero 90-square scan, zero moves[] buffer, and passes (grp, slot) for O(1) quiet-rank lookup!
+    // If `onCap` or `onQuiet` returns `bool`, returning `false` immediately stops enumeration.
     template<class OnCapture, class OnQuiet>
-    inline void for_each_legal_move(const Position& p, int side,
+    inline bool for_each_legal_move(const Position& p, int side,
                                     OnCapture&& onCap, OnQuiet&& onQuiet) const {
-        for_each_pseudo_pos(p, side, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t t) {
-            Squares after = p.occupied;
-            after.toggle(from);
-            if (!cap) after.toggle(to);
-            const int king = (t == QK) ? to : p.board.kingPos[side];
-            if (in_check(p, after, side, king, cap ? to : -1)) return;
-            if (cap) onCap(cap, from, to);
-            else onQuiet(grp, slot, from, to);
-        });
+        constexpr bool CapEarly = std::is_same_v<decltype(onCap(uint8_t{}, 0, 0)), bool>;
+        constexpr bool QuietEarly = std::is_same_v<decltype(onQuiet(uint8_t{}, uint8_t{}, 0, 0)), bool>;
+        if constexpr (CapEarly || QuietEarly) {
+            return for_each_pseudo_pos<0>(p, side, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t t) -> bool {
+                Squares after = p.occupied;
+                after.toggle(from);
+                if (!cap) after.toggle(to);
+                const int king = (t == QK) ? to : p.board.kingPos[side];
+                if (in_check(p, after, side, king, cap ? to : -1)) return true;
+                if (cap) {
+                    if constexpr (CapEarly) return onCap(cap, from, to);
+                    else { onCap(cap, from, to); return true; }
+                } else {
+                    if constexpr (QuietEarly) return onQuiet(grp, slot, from, to);
+                    else { onQuiet(grp, slot, from, to); return true; }
+                }
+            });
+        } else {
+            return for_each_pseudo_pos<0>(p, side, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t t) {
+                Squares after = p.occupied;
+                after.toggle(from);
+                if (!cap) after.toggle(to);
+                const int king = (t == QK) ? to : p.board.kingPos[side];
+                if (in_check(p, after, side, king, cap ? to : -1)) return;
+                if (cap) onCap(cap, from, to);
+                else onQuiet(grp, slot, from, to);
+            });
+        }
+    }
+
+    // Legal quiet-only move enumerator: skips all captures BEFORE `in_check` and stops
+    // cannon rays at the first blocker. Supports bool-returning callbacks for early exit.
+    template<class OnQuiet>
+    inline bool for_each_legal_quiet(const Position& p, int side, OnQuiet&& onQuiet) const {
+        constexpr bool QuietEarly = std::is_same_v<decltype(onQuiet(uint8_t{}, uint8_t{}, 0, 0)), bool>;
+        if constexpr (QuietEarly) {
+            return for_each_pseudo_pos<1>(p, side, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t, uint8_t t) -> bool {
+                Squares after = p.occupied;
+                after.toggle(from);
+                after.toggle(to);
+                const int king = (t == QK) ? to : p.board.kingPos[side];
+                if (in_check(p, after, side, king, -1)) return true;
+                return onQuiet(grp, slot, from, to);
+            });
+        } else {
+            return for_each_pseudo_pos<1>(p, side, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t, uint8_t t) {
+                Squares after = p.occupied;
+                after.toggle(from);
+                after.toggle(to);
+                const int king = (t == QK) ? to : p.board.kingPos[side];
+                if (in_check(p, after, side, king, -1)) return;
+                onQuiet(grp, slot, from, to);
+            });
+        }
     }
 
     // Fast flip_material index computation for symmetric materials (no Board decode!).
@@ -880,37 +1056,78 @@ struct RetroLayout {
         return rank_config_from_pieces(childCfg, byPieceSq, byPieceN, idxOut);
     }
 
+    template<class Index>
+    inline void decode_board_only(Index index, Position& p) const {
+        std::memset(p.board.sq, 0, sizeof(p.board.sq));
+        uint64_t cur = (uint64_t)index;
+        for (uint8_t idx = 0; idx < activeCount; ++idx) {
+            const uint8_t id = activeGroups[idx];
+            const Group& gr = group[id];
+            uint64_t rem = 0;
+            cur = gr.radixDiv.divmod(cur, rem);
+            const uint16_t r = (uint16_t)rem;
+            p.rank[id] = r;
+            const uint8_t* squares = gr.sqs[r].sq;
+            const uint8_t* codes = gr.pieceType;
+            const uint8_t n = gr.pieceCount;
+            for (uint8_t k = 0; k < n; ++k) p.board.sq[squares[k]] = codes[k];
+        }
+    }
+
+    // Lazily populate `p.occupied` and `p.board.kingPos[0..1]` after `decode_board_only`
+    // (avoids divmod + 90-byte memset on the rare path that needs capture/flag checks).
+    inline void fill_board_meta(Position& p) const {
+        p.occupied = {};
+        p.board.kingPos[0] = p.board.kingPos[1] = -1;
+        for (uint8_t idx = 0; idx < activeCount; ++idx) {
+            const uint8_t id = activeGroups[idx];
+            const Group& gr = group[id];
+            const uint8_t* squares = gr.sqs[p.rank[id]].sq;
+            const uint8_t* codes = gr.pieceType;
+            const uint8_t n = gr.pieceCount;
+            for (uint8_t k = 0; k < n; ++k) {
+                const uint8_t sq = squares[k], code = codes[k];
+                p.occupied.toggle(sq);
+                if (piece_type(code) == QK) p.board.kingPos[side_of(code)] = (int8_t)sq;
+            }
+        }
+    }
+
     template<class Index, class Emit>
     inline void predecessors(Index index, int side, Emit&& emit) const {
         Position p;
-        decode<false>(index, p);
-        const auto& geo = retro_geo();
-        const bool twoBoards = group[pivotGroup].rows[p.rank[pivotGroup]].mirror != p.rank[pivotGroup];
+        decode_board_only(index, p);
+        const uint16_t pivRank = p.rank[pivotGroup];
+        const uint16_t pivMir = group[pivotGroup].rows[pivRank].mirror;
+        const bool twoBoards = pivMir != pivRank;
+        const bool otherMirrorOk = twoBoards && (pivMir < pivotCanonical);
         Index mirror = 0;
         bool haveMirror = false;
-        for (uint8_t idx = 0; idx < activeCount; ++idx) {
-            const uint8_t id = activeGroups[idx];
-            if (group[id].side != side) continue;
+        const uint8_t gc = sideGroupCount[side];
+        for (uint8_t gi = 0; gi < gc; ++gi) {
+            const uint8_t id = sideGroups[side][gi];
             const Group& gr = group[id];
-            const auto& row = gr.rows[p.rank[id]];
+            const uint16_t r = p.rank[id];
+            const auto& row = gr.rows[r];
             const auto stride = (Index)gr.stride;
-            const auto base = index - p.rank[id] * stride;
+            const auto base = index - r * stride;
+            const bool isPiv = (id == pivotGroup);
+            const auto* rev = gr.reverse.data();
             for (uint32_t j = row.begin; j < row.end; ++j) {
-                const auto& st = gr.reverse[j];
-                if (p.board.sq[st.from]) continue;
+                const auto& st = rev[j];
+                if (p.board.sq[st.from]) {
+                    if (st.blocker <= -2) j += (uint32_t)(-2 - st.blocker);
+                    continue;
+                }
                 if (st.blocker >= 0 && p.board.sq[st.blocker]) continue;
-                if (st.blocker == -2 && p.occupied.intersects(geo.routes[st.from][st.to].between)) continue;
                 const auto normal = uint16_t(st.pair);
                 const auto reflected = uint16_t(st.pair >> 16);
-                if (id != pivotGroup || normal < pivotCanonical)
+                if (!isPiv || normal < pivotCanonical)
                     emit(base + normal * stride);
-                const bool mirrorPivotCanonical = id == pivotGroup
-                    ? reflected < pivotCanonical
-                    : group[pivotGroup].rows[p.rank[pivotGroup]].mirror < pivotCanonical;
-                if (twoBoards && mirrorPivotCanonical) {
+                if (isPiv ? (twoBoards && reflected < pivotCanonical) : otherMirrorOk) {
                     if (!haveMirror) {
-                        for (uint8_t gi = 0; gi < activeCount; ++gi) {
-                            const uint8_t g = activeGroups[gi];
+                        for (uint8_t ai = 0; ai < activeCount; ++ai) {
+                            const uint8_t g = activeGroups[ai];
                             mirror += group[g].rows[p.rank[g]].mirror * (Index)group[g].stride;
                         }
                         haveMirror = true;
@@ -1054,10 +1271,9 @@ struct RetroLayout {
         // Note: if pivotGroup is red, q.rank[pivotGroup] might be >= pivotCanonical!
         // So we must ensure reverse moves exist for full validCount on red groups
         // when symmetric == true (or simply handle red pivot non-canonical via mirror).
-        const auto& geo = retro_geo();
-        for (uint8_t idx = 0; idx < activeCount; ++idx) {
-            const uint8_t id = activeGroups[idx];
-            if (group[id].side != kRed) continue;
+        const uint8_t gc = sideGroupCount[kRed];
+        for (uint8_t gi = 0; gi < gc; ++gi) {
+            const uint8_t id = sideGroups[kRed][gi];
             const Group& gr = group[id];
             const uint16_t rk = q.rank[id];
             const auto stride = (Index)gr.stride;
@@ -1065,16 +1281,20 @@ struct RetroLayout {
             const uint16_t rkMir = (uint16_t)(group[id < 5 ? id + 5 : id - 5].flipPair[bRank[id < 5 ? id + 5 : id - 5]] >> 16);
             const auto mbase = qMirrorIdx - rkMir * stride;
             const auto& row = gr.rows[rk];
+            const bool isPiv = (id == pivotGroup);
+            const auto* rev = gr.reverse.data();
             for (uint32_t j = row.begin; j < row.end; ++j) {
-                const auto& st = gr.reverse[j];
-                if (q.board.sq[st.from]) continue;
+                const auto& st = rev[j];
+                if (q.board.sq[st.from]) {
+                    if (st.blocker <= -2) j += (uint32_t)(-2 - st.blocker);
+                    continue;
+                }
                 if (st.blocker >= 0 && q.board.sq[st.blocker]) continue;
-                if (st.blocker == -2 && q.occupied.intersects(geo.routes[st.from][st.to].between)) continue;
                 const auto normal = uint16_t(st.pair);
                 const auto reflected = uint16_t(st.pair >> 16);
-                const bool pCanon = (id == pivotGroup) ? (normal < pivotCanonical) : (qPivotNormal < pivotCanonical);
+                const bool pCanon = isPiv ? (normal < pivotCanonical) : (qPivotNormal < pivotCanonical);
                 if (pCanon) emit(base + normal * stride);
-                const bool mpCanon = (id == pivotGroup) ? (reflected < pivotCanonical) : (qPivotMirror < pivotCanonical);
+                const bool mpCanon = isPiv ? (reflected < pivotCanonical) : (qPivotMirror < pivotCanonical);
                 if (twoBoards && mpCanon) emit(mbase + reflected * stride);
             }
         }

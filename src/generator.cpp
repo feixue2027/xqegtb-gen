@@ -806,9 +806,8 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
                     if (nOppChase == 0) return;
                     uint32_t legalQuiet[256];
                     int nQuiet = 0;
-                    layout.for_each_legal_move(
+                    layout.for_each_legal_quiet(
                         p, side,
-                        [](uint8_t, int, int) {},
                         [&](uint8_t, uint8_t, int from, int to) {
                             if (nQuiet < 256) legalQuiet[nQuiet++] = make_move(from, to);
                         });
@@ -832,9 +831,8 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
                     }
                 } else {
                     bool markedSelf = false;
-                    layout.for_each_legal_move(
+                    layout.for_each_legal_quiet(
                         p, side,
-                        [](uint8_t, int, int) {},
                         [&](uint8_t grp, uint8_t slot, int, int to) {
                             uint64_t ch[2];
                             const int nc = get_child_dual_slot(i, p, grp, slot, to, ch);
@@ -948,8 +946,7 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
         if (bothCheck) {
             bool hasMutualCheck = false, hasNonEvading = false, hasCheckingOnly = false;
             int evadingCount = 0;
-            layout.for_each_pseudo_pos(p, side, [&](uint8_t grp, uint8_t slot, int, int to, uint8_t cap, uint8_t) {
-                if (cap) return;
+            layout.for_each_pseudo_quiet_pos(p, side, [&](uint8_t grp, uint8_t slot, int, int to) {
                 const uint64_t c = get_child_slot(idx, p, grp, slot, to);
                 if (c >= count) return;
                 const uint16_t cw = dtc[opp][c];
@@ -994,16 +991,18 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
                     w &= ~0x0100u; return true;
                 }
                 bool found = false;
-                layout.for_each_pseudo_pos(p1, oppColor, [&](uint8_t g2, uint8_t sl2, int from2, int to2, uint8_t cap2, uint8_t) {
-                    if (found || cap2) return;
+                layout.for_each_pseudo_quiet_pos(p1, oppColor, [&](uint8_t g2, uint8_t sl2, int from2, int to2) -> bool {
                     const uint64_t c2 = layout.quiet_child_slot(idx1, p1, g2, sl2, to2);
-                    if (c2 >= count) return;
+                    if (c2 >= count) return true;
                     const uint16_t cw2 = dtcDest[c2];
                     if (cw2 != 0xFFFFu && bm_get(unDest, c2) && (cw2 & 0x0100u)) {
                         const uint32_t rm = make_move(from2, to2);
-                        if (!gives_check(p1.board, rm) && escaped_chase_targets(p1.board, rm))
+                        if (!gives_check(p1.board, rm) && escaped_chase_targets(p1.board, rm)) {
                             found = true;
+                            return false;
+                        }
                     }
+                    return true;
                 });
                 if (!found) { w &= ~0x0100u; return true; }
             }
@@ -1015,8 +1014,7 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
             bool changed = false, hasMutualChase = false, hasNonEscaping = false, hasChasingNonEvade = false;
             uint32_t chaseMoves[256];
             int chaseCount = 0;
-            layout.for_each_pseudo_pos(p, side, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t) {
-                if (cap) return;
+            layout.for_each_pseudo_quiet_pos(p, side, [&](uint8_t grp, uint8_t slot, int from, int to) {
                 const uint32_t m = make_move(from, to);
                 const uint64_t c = get_child_slot(idx, p, grp, slot, to);
                 if (c >= count) return;
@@ -1054,12 +1052,11 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
         int evadingCount = 0;
         uint32_t chaseMoves[256];
         int chaseCount = 0;
-        layout.for_each_pseudo_pos(p, side, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t) {
-            if (cap || (!checkActive && !chaseActive)) return;
+        layout.for_each_pseudo_quiet_pos(p, side, [&](uint8_t grp, uint8_t slot, int from, int to) -> bool {
             const uint64_t c = get_child_slot(idx, p, grp, slot, to);
-            if (c >= count) return;
+            if (c >= count) return true;
             const uint16_t cw = dtc[opp][c];
-            if (cw == 0xFFFFu) return;
+            if (cw == 0xFFFFu) return true;
             const bool unres = bm_get(unresolved[opp].data(), c);
             const bool notWin = is_not_known_win(opp, c, distMask);
             if (checkActive && notWin) {
@@ -1070,6 +1067,7 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
                 if (!unres || !(cw & 0x0200u)) { chaseActive = false; changed = true; w &= ~0x0100u; }
                 else if (chaseCount < 256) chaseMoves[chaseCount++] = make_move(from, to);
             }
+            return checkActive || chaseActive;
         });
         if (!checkActive && !chaseActive) return changed;
         if (!chaseActive) {
@@ -1090,13 +1088,15 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
 
         if (w & 0x0080u) {
             bool keep = false;
-            layout.for_each_pseudo_pos(p, side, [&](uint8_t grp, uint8_t slot, int, int to, uint8_t cap, uint8_t) {
-                if (keep || cap) return;
+            layout.for_each_pseudo_quiet_pos(p, side, [&](uint8_t grp, uint8_t slot, int, int to) -> bool {
                 const uint64_t c = get_child_slot(idx, p, grp, slot, to);
-                if (c >= count) return;
+                if (c >= count) return true;
                 const uint16_t cw = dtc[opp][c];
-                if (cw != 0xFFFFu && bm_get(unresolved[opp].data(), c) && (cw & 0x0040u))
+                if (cw != 0xFFFFu && bm_get(unresolved[opp].data(), c) && (cw & 0x0040u)) {
                     keep = true;
+                    return false;
+                }
+                return true;
             });
             if (keep) return false;
             w &= ~0x0080u;
@@ -1113,23 +1113,23 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
             Cand cands[256];
             int nCand = 0;
             bool earlyKeep = false;
-            layout.for_each_pseudo_pos(p, side, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t) {
-                if (earlyKeep || cap) return;
+            layout.for_each_pseudo_quiet_pos(p, side, [&](uint8_t grp, uint8_t slot, int from, int to) -> bool {
                 const uint32_t m = make_move(from, to);
                 const uint64_t c = get_child_slot(idx, p, grp, slot, to);
-                if (c >= count) return;
+                if (c >= count) return true;
                 const uint16_t cw = dtc[opp][c];
-                if (cw == 0xFFFFu) return;
+                if (cw == 0xFFFFu) return true;
                 const bool unres = bm_get(unresolved[opp].data(), c);
                 if (unres && (cw & 0x0100u)) {
                     const ChaseTargets esc = escaped_chase_targets(b, m);
                     if (esc) {
-                        if (mode == 0) { earlyKeep = true; return; }
+                        if (mode == 0) { earlyKeep = true; return false; }
                         if (nCand < 256) cands[nCand++] = {m, c, esc};
                     }
                 }
                 if (!hasNonEscOrDraw && (!unres || !(cw & 0x0200u)) && is_not_known_win(opp, c, distMask))
                     hasNonEscOrDraw = true;
+                return true;
             });
             if (earlyKeep) return false;
             if (nCand > 0) {
@@ -1146,18 +1146,17 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
                     bool hasDCReply = false, allNonLosingEsc = true, hasNonEvadeChasing = false, stopScan = false;
                     uint32_t escReplies[256]; int nEsc = 0;
                     uint32_t dcReplies[256];  int nDC = 0;
-                    layout.for_each_pseudo_pos(p1, oppColor, [&](uint8_t g2, uint8_t sl2, int from2, int to2, uint8_t cap2, uint8_t) {
-                        if (stopScan || cap2) return;
+                    layout.for_each_pseudo_quiet_pos(p1, oppColor, [&](uint8_t g2, uint8_t sl2, int from2, int to2) -> bool {
                         const uint64_t c2 = layout.quiet_child_slot(idx1, p1, g2, sl2, to2);
-                        if (c2 >= count) return;
+                        if (c2 >= count) return true;
                         const uint16_t cw2 = dtcDest[c2];
-                        if (cw2 == 0xFFFFu) return;
+                        if (cw2 == 0xFFFFu) return true;
                         const uint32_t rm = make_move(from2, to2);
                         const bool unres2 = bm_get(unDest, c2);
                         if (is_not_known_win(destSide, c2, distMask)) {
                             if (!unres2 || !(cw2 & 0x0200u)) {
                                 allNonLosingEsc = false;
-                                if (!isCounter) { stopScan = true; return; }
+                                if (!isCounter) { stopScan = true; return false; }
                                 if (mode == 2 && !hasNonEvadeChasing && unres2 &&
                                     (cw2 & 0x0100u) && !(cw2 & 0x0080u) && escaped_chase_targets(p1.board, rm)) {
                                     hasNonEvadeChasing = true;
@@ -1170,6 +1169,7 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
                             hasDCReply = true;
                             if (nDC < 256) dcReplies[nDC++] = rm;
                         }
+                        return true;
                     });
                     if (hasDCReply && (!hasNonEvadeChasing || mode < 2)) {
                         for (int d = 0; d < nDC; ++d)
@@ -1188,36 +1188,36 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
         }
 
         bool keepDef = false;
-        layout.for_each_pseudo_pos(p, side, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t) {
-            if (keepDef || cap) return;
+        layout.for_each_pseudo_quiet_pos(p, side, [&](uint8_t grp, uint8_t slot, int from, int to) -> bool {
             const uint64_t c = get_child_slot(idx, p, grp, slot, to);
-            if (c >= count) return;
+            if (c >= count) return true;
             const uint16_t cw = dtc[opp][c];
-            if (cw == 0xFFFFu || !bm_get(unresolved[opp].data(), c) || !(cw & 0x0100u)) return;
+            if (cw == 0xFFFFu || !bm_get(unresolved[opp].data(), c) || !(cw & 0x0100u)) return true;
             const uint32_t m = make_move(from, to);
             const ChaseTargets esc = escaped_chase_targets(b, m);
-            if (!esc) return;
-            if (mode == 0) { keepDef = true; return; }
+            if (!esc) return true;
+            if (mode == 0) { keepDef = true; return false; }
             RetroLayout::Position p1;
             uint64_t idx1 = 0;
             bool mir1 = false;
-            if (!layout.make_quiet_pos(idx, p, m, p1, idx1, mir1)) return;
+            if (!layout.make_quiet_pos(idx, p, m, p1, idx1, mir1)) return true;
             bool ok = true;
             int nEsc = 0;
             ChaseTargets common = mir1 ? esc.mirrored() : esc;
-            layout.for_each_pseudo_pos(p1, oppColor, [&](uint8_t g2, uint8_t sl2, int from2, int to2, uint8_t cap2, uint8_t) {
-                if (!ok || cap2) return;
+            layout.for_each_pseudo_quiet_pos(p1, oppColor, [&](uint8_t g2, uint8_t sl2, int from2, int to2) -> bool {
                 const uint64_t c2 = layout.quiet_child_slot(idx1, p1, g2, sl2, to2);
-                if (c2 >= count) return;
+                if (c2 >= count) return true;
                 const uint16_t cw2 = dtcDest[c2];
-                if (cw2 == 0xFFFFu) return;
+                if (cw2 == 0xFFFFu) return true;
                 if (is_not_known_win(destSide, c2, distMask)) {
-                    if (!bm_get(unDest, c2) || !(cw2 & 0x0200u)) { ok = false; return; }
+                    if (!bm_get(unDest, c2) || !(cw2 & 0x0200u)) { ok = false; return false; }
                     common.intersect(new_chase_targets(p1.board, make_move(from2, to2)));
                     ++nEsc;
                 }
+                return true;
             });
-            if (ok && nEsc > 0 && common) keepDef = true;
+            if (ok && nEsc > 0 && common) { keepDef = true; return false; }
+            return true;
         });
         if (keepDef) return false;
         w &= ~0x0200u;
@@ -1681,11 +1681,11 @@ void adjudicate_dtc_impl(const RetroLayout& layout,
                         RetroLayout::Position p;
                         layout.decode<false>(idx, p);
                         bool ok = true;
-                        layout.for_each_pseudo_pos(p, loser, [&](uint8_t grp, uint8_t slot, int, int to, uint8_t cap, uint8_t) {
-                            if (!ok || cap) return;
+                        layout.for_each_pseudo_quiet_pos(p, loser, [&](uint8_t grp, uint8_t slot, int, int to) -> bool {
                             const uint64_t c = get_child_slot(idx, p, grp, slot, to);
-                            if (c >= count || dtc[winner][c] == 0xFFFFu) return;
-                            if (!bm_get(winKnown.data(), c)) ok = false;
+                            if (c >= count || dtc[winner][c] == 0xFFFFu) return true;
+                            if (!bm_get(winKnown.data(), c)) { ok = false; return false; }
+                            return true;
                         });
                         return ok;
                     };
@@ -2053,9 +2053,8 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                     if (nOppChase == 0) return;
                     uint32_t legalQuiet[256];
                     int nQuiet = 0;
-                    layout.for_each_legal_move(
+                    layout.for_each_legal_quiet(
                         p, side,
-                        [](uint8_t, int, int) {},
                         [&](uint8_t, uint8_t, int from, int to) {
                             if (nQuiet < 256) legalQuiet[nQuiet++] = make_move(from, to);
                         });
@@ -2077,9 +2076,8 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                     if (markedSelf) dtmSide.mark(i, kDtmEscaping);
                 } else if (cls == 2) {
                     bool markedSelf = false;
-                    layout.for_each_legal_move(
+                    layout.for_each_legal_quiet(
                         p, side,
-                        [](uint8_t, int, int) {},
                         [&](uint8_t grp, uint8_t slot, int, int to) {
                             uint64_t ch[2];
                             const int nc = get_child_dual_slot(i, p, grp, slot, to, ch);
@@ -2181,28 +2179,33 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                 nw &= ~kDtmChasing;
             if (nw & 0x5000u) {
                 RetroLayout::Position p;
-                layout.decode<true>(i, p);
+                layout.decode_board_only(i, p);
                 const Board& b = p.board;
                 const bool checkFlag = (nw & kDtmChecking) != 0;
                 const bool chaseFlag = (nw & kDtmChasing) != 0;
                 bool keepCheck = !checkFlag, keepChase = !chaseFlag;
                 uint32_t chaseMoves[256];
                 int chaseCount = 0;
-                layout.for_each_pseudo_pos(p, s, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t) {
-                    if (cap) return;
+                layout.for_each_pseudo_quiet_pos(p, s, [&](uint8_t grp, uint8_t slot, int from, int to) -> bool {
                     const uint64_t c = get_child_slot(i, p, grp, slot, to);
-                    if (c >= count) return;
+                    if (c >= count) return true;
                     const uint16_t cw = dtm[opp][c];
-                    if (cw == 0xFFFFu) return;
-                    if (checkFlag && (cw & kDtmEvadingCheck)) keepCheck = true;
+                    if (cw == 0xFFFFu) return true;
+                    if (checkFlag && (cw & kDtmEvadingCheck)) {
+                        keepCheck = true;
+                        if (!chaseFlag) return false;
+                    }
                     if (chaseFlag && (cw & kDtmEscaping)) {
                         keepChase = true;
                         if (chaseCount < 256) chaseMoves[chaseCount++] = make_move(from, to);
                     }
+                    return true;
                 });
                 if (!keepCheck) nw &= ~kDtmChecking;
                 if (!keepChase) nw &= ~kDtmChasing;
                 else if (chaseCount > 0) {
+                    layout.fill_board_meta(p);
+                    layout.fill_attackers(p, s ^ 1);
                     const bool inCheck = layout.in_check(p, p.occupied, s, b.kingPos[s]);
                     uint32_t realChase[256];
                     int realCount = 0;
@@ -2221,18 +2224,19 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                             uint64_t idx1 = 0;
                             bool mir1 = false;
                             if (!layout.make_quiet_pos(i, p, realChase[j], p1, idx1, mir1)) continue;
-                            layout.for_each_pseudo_pos(p1, oppColor, [&](uint8_t g2, uint8_t sl2, int from2, int to2, uint8_t cap2, uint8_t) {
-                                if (supported || cap2) return;
+                            layout.for_each_pseudo_quiet_pos(p1, oppColor, [&](uint8_t g2, uint8_t sl2, int from2, int to2) -> bool {
                                 const uint64_t c2 = layout.quiet_child_slot(idx1, p1, g2, sl2, to2);
-                                if (c2 >= count) return;
+                                if (c2 >= count) return true;
                                 const uint16_t cw2 = dtmDest[c2];
                                 if (cw2 != 0xFFFFu && (cw2 & kDtmChasing)) {
                                     const uint32_t repMove = make_move(from2, to2);
                                     if (!gives_check(p1.board, repMove) &&
                                         escaped_chase_targets(p1.board, repMove)) {
                                         supported = true;
+                                        return false;
                                     }
                                 }
+                                return true;
                             });
                         }
                         if (!supported) nw &= ~kDtmChasing;
@@ -2245,45 +2249,47 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                 nw &= ~kDtmEscaping;
             if (nw & 0xA000u) {
                 RetroLayout::Position p;
-                layout.decode<false>(i, p);
+                layout.decode_board_only(i, p);
                 const Board& b = p.board;
                 if (nw & kDtmEvadingCheck) {
                     bool supported = false;
-                    layout.for_each_pseudo_pos(p, s, [&](uint8_t grp, uint8_t slot, int, int to, uint8_t cap, uint8_t) {
-                        if (supported || cap) return;
+                    layout.for_each_pseudo_quiet_pos(p, s, [&](uint8_t grp, uint8_t slot, int, int to) -> bool {
                         const uint64_t c = get_child_slot(i, p, grp, slot, to);
-                        if (c >= count) return;
+                        if (c >= count) return true;
                         const uint16_t cw = dtm[opp][c];
-                        if (cw != 0xFFFFu && (cw & kDtmChecking)) supported = true;
+                        if (cw != 0xFFFFu && (cw & kDtmChecking)) { supported = true; return false; }
+                        return true;
                     });
                     if (!supported) nw &= ~kDtmEvadingCheck;
                 } else {
+                    layout.fill_board_meta(p);
                     bool supported = false;
                     const auto& dtmDest = dtm[SingleStream ? 0 : s];
-                    layout.for_each_pseudo_pos(p, s, [&](uint8_t grp, uint8_t slot, int from, int to, uint8_t cap, uint8_t) {
-                        if (supported || cap) return;
+                    layout.for_each_pseudo_quiet_pos(p, s, [&](uint8_t grp, uint8_t slot, int from, int to) -> bool {
                         const uint64_t c = get_child_slot(i, p, grp, slot, to);
-                        if (c >= count) return;
+                        if (c >= count) return true;
                         const uint16_t cw = dtm[opp][c];
-                        if (cw == 0xFFFFu || !(cw & kDtmChasing)) return;
+                        if (cw == 0xFFFFu || !(cw & kDtmChasing)) return true;
                         const uint32_t mv = make_move(from, to);
                         const ChaseTargets esc = escaped_chase_targets(b, mv);
-                        if (!esc) return;
+                        if (!esc) return true;
                         RetroLayout::Position p1;
                         uint64_t idx1 = 0;
                         bool mir1 = false;
-                        if (!layout.make_quiet_pos(i, p, mv, p1, idx1, mir1)) return;
+                        if (!layout.make_quiet_pos(i, p, mv, p1, idx1, mir1)) return true;
                         const ChaseTargets escOrient = mir1 ? esc.mirrored() : esc;
-                        layout.for_each_pseudo_pos(p1, oppColor, [&](uint8_t g2, uint8_t sl2, int from2, int to2, uint8_t cap2, uint8_t) {
-                            if (supported || cap2) return;
+                        layout.for_each_pseudo_quiet_pos(p1, oppColor, [&](uint8_t g2, uint8_t sl2, int from2, int to2) -> bool {
                             const uint64_t c2 = layout.quiet_child_slot(idx1, p1, g2, sl2, to2);
-                            if (c2 >= count) return;
+                            if (c2 >= count) return true;
                             const uint16_t cw2 = dtmDest[c2];
                             if (cw2 != 0xFFFFu && (cw2 & kDtmEscaping) &&
                                 escOrient.overlaps(new_chase_targets(p1.board, make_move(from2, to2)))) {
                                 supported = true;
+                                return false;
                             }
+                            return true;
                         });
+                        return !supported;
                     });
                     if (!supported) nw &= ~kDtmEscaping;
                 }
@@ -2653,8 +2659,7 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                 const bool wCheck = (w & kDtmChecking) != 0;
                 const bool wChase = (w & kDtmChasing) != 0;
                 uint32_t deg = 0;
-                layout.for_each_pseudo_pos(p, loser, [&](uint8_t grp, uint8_t slot, int, int to, uint8_t cap, uint8_t) {
-                    if (cap) return;
+                layout.for_each_pseudo_quiet_pos(p, loser, [&](uint8_t grp, uint8_t slot, int, int to) {
                     const uint64_t c = get_child_slot(idx, p, grp, slot, to);
                     if (c >= count) return;
                     const uint16_t cw = dw[c];
@@ -3071,16 +3076,16 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
                         RetroLayout::Position p;
                         layout.decode<false>(idx, p);
                         bool ok = true;
-                        layout.for_each_pseudo_pos(p, loser, [&](uint8_t grp, uint8_t slot, int, int to, uint8_t cap, uint8_t) {
-                            if (!ok || cap) return;
+                        layout.for_each_pseudo_quiet_pos(p, loser, [&](uint8_t grp, uint8_t slot, int, int to) -> bool {
                             const uint64_t c = get_child_slot(idx, p, grp, slot, to);
-                            if (c >= count) return;
+                            if (c >= count) return true;
                             const uint16_t cw = dtm[winner][c];
-                            if (cw == 0xFFFFu) return;
+                            if (cw == 0xFFFFu) return true;
                             const bool pairedFlag =
                                 ((w & kDtmChecking) && (cw & kDtmEvadingCheck)) ||
                                 ((w & kDtmChasing) && (cw & kDtmEscaping));
-                            if (!pairedFlag && !bm_get(settledWin.data(), c)) ok = false;
+                            if (!pairedFlag && !bm_get(settledWin.data(), c)) { ok = false; return false; }
+                            return true;
                         });
                         return ok;
                     };
@@ -3265,76 +3270,359 @@ bool seed_repetition_dtm_generic(const RetroLayout& layout,
 // ---------------------------------------------------------------------------
 // uint64-capable, parallelized refine_repetition_dtm
 // ---------------------------------------------------------------------------
+template<class Plane>
+static inline void prefetch_dtm_plane(const Plane& plane, uint64_t idx) {
+    if constexpr (std::is_pointer_v<std::decay_t<Plane>>) {
+        __builtin_prefetch(plane + idx, 0, 0);
+    } else if constexpr (std::is_same_v<std::decay_t<Plane>, DtmPlaneView<false>>) {
+        __builtin_prefetch(plane.words + idx, 0, 0);
+    }
+}
+
 template<class Index, bool SingleStream, class Plane, class Capture>
 bool refine_repetition_dtm_impl(const RetroLayout& layout,
                                 Plane (&dtmPlanes)[2],
                                 bool thinkDoubleChase,
                                 Capture&& capture,
-                                int threads, const RepCaptureSummary* captureSummary = nullptr) {
+                                int threads, const RepCaptureSummary* captureSummary = nullptr,
+                                uint64_t capMemoBudgetBytes = 256ull << 20) {
     constexpr int kStreams = SingleStream ? 1 : 2;
     const uint64_t count = layout.count;
     const auto relevant = [](uint16_t code, bool win) {
         return code < kInvalid && (code & kDtmPly) && bool(code & kDtmWin) == win;
     };
-    DtmQuietLookup lookup = [&](const Board& b, int side) -> uint16_t {
-        uint64_t index = 0;
-        if (SingleStream && side == 1) {
-            Board m = b;
-            m.flip_material();
-            return rank_config_board_to_index(layout.cfg, m, index) ? dtmPlanes[0][index] : 0;
-        }
-        return rank_config_board_to_index(layout.cfg, b, index) ? dtmPlanes[SingleStream ? 0 : side][index] : 0;
+
+    const uint64_t capMemoLimit = (capMemoBudgetBytes > (128ull << 20))
+        ? (capMemoBudgetBytes - (64ull << 20))
+        : (capMemoBudgetBytes / 2);
+    const char* noCapMemoEnv = std::getenv("XQ_NO_REFINE_CAP_MEMO");
+    const bool allowCapMemo = !captureSummary && count <= capMemoLimit &&
+        !(noCapMemoEnv && std::strcmp(noCapMemoEnv, "1") == 0);
+    // Lazy per-winner capture shortest-edge memo (1 byte/slot, demand-paged zero memory):
+    // 0 = uncached, 1 = no winning capture, 2..254 = even cap edge (v-1)*2, 255 = overflow (>=508).
+    LargeBuf<uint8_t> capMemo;
+
+    // Helper: check if a loser at `layer` is already stale against current dtmPlanes[winSide].
+    auto loser_fresh_at_layer = [&](Index lIdx, int lSide, unsigned layer, uint16_t& freshWordOut) -> bool {
+        const int wSide = SingleStream ? 0 : (lSide ^ 1);
+        const uint16_t parent = dtmPlanes[lSide][lIdx];
+        if (!relevant(parent, false) || unsigned(parent & kDtmPly) != layer) return false;
+        const bool hasFlags = bool(parent & (kDtmChecking | kDtmChasing));
+        RetroLayout::Position lp;
+        if (hasFlags) layout.decode<false>(lIdx, lp);
+        else layout.decode_board_only(lIdx, lp);
+        DtmReply reps[256];
+        unsigned rcnt = 0, longestQ = 0;
+        layout.for_each_pseudo_quiet_pos(lp, lSide, [&](uint8_t g, uint8_t sl, int from, int to) {
+            const uint64_t ch = SingleStream ? layout.quiet_child_sym_slot(lp, g, sl, to)
+                                             : layout.quiet_child_slot(lIdx, lp, g, sl, to);
+            if (ch >= count) return;
+            const uint16_t code = dtmPlanes[wSide][ch];
+            if (!relevant(code, true)) return;
+            const unsigned d = unsigned(code & kDtmPly);
+            if (d > longestQ) longestQ = d;
+            if (hasFlags && rcnt < 256) reps[rcnt++] = {make_move(from, to), code};
+        });
+        if (!longestQ || longestQ + 1 <= layer) return false;
+        const unsigned cand = hasFlags ? dtm_loss_candidate(lp.board, parent, reps, rcnt) : (longestQ + 1);
+        if (cand <= layer) return false;
+        freshWordOut = (cand > kDtmPly) ? 0xFFFFu : uint16_t((parent & ~kDtmPly) | uint16_t(cand));
+        return true;
     };
 
-    auto eval_one = [&](Index index, int side, bool win, unsigned layer, uint16_t& newWordOut) -> bool {
+    struct DcLayerP2 {
+        Index p2Idx;
+        ChaseTargets p2Esc;
+    };
+    struct DcLayerEsc {
+        Index p1Idx;
+        uint16_t p1Dist;
+        std::vector<DcLayerP2> p2s; // OR: escape continues iff >=1 p2 holds
+    };
+    struct DcLayerCand {
+        Index idx;
+        uint16_t word;
+        uint16_t baseWord;
+        std::vector<DcLayerEsc> escapes; // AND: parent stays bumped iff all escapes continue
+    };
+
+    // Cold out-of-line helper for flagged losers: receives already-collected tied-longest
+    // moves/words directly (zero extra dtmPlanes lookups, zero redundant max scan).
+    auto eval_loss_flagged = [&](uint16_t parent, unsigned longest, RetroLayout::Position& p,
+                                 const uint32_t* tieMoves, const uint64_t* tieWords, unsigned tieCount)
+#if defined(__clang__) || defined(__GNUC__)
+        __attribute__((noinline))
+#endif
+        -> unsigned {
+        layout.fill_board_meta(p);
+        return dtm_loss_candidate_ties(p.board, parent, longest, tieMoves, tieWords, tieCount);
+    };
+
+    // Cold out-of-line helper for flagged winners (keeps ~6 KiB replies + dc_continues
+    // stack frame completely out of the hot eval_one / eval_fused_pull fast path).
+    // Returns candidate distance, or kDtmPly + 2 if deferred into dcLayerVec.
+    auto eval_win_flagged = [&](Index index, int side, int opp, unsigned layer,
+                                uint16_t parent, unsigned distance, unsigned bestQuiet, unsigned cap,
+                                RetroLayout::Position& p, bool hasMeta,
+                                const uint64_t* qChild, const uint32_t* qMove, unsigned qcnt,
+                                std::vector<Index>* dcMissedVec,
+                                std::vector<DcLayerCand>* dcLayerVec)
+#if defined(__clang__) || defined(__GNUC__)
+        __attribute__((noinline))
+#endif
+        -> unsigned {
+        if (!hasMeta) layout.fill_board_meta(p);
+        DtmReply replies[256];
+        unsigned rcount = 0;
+        for (unsigned qi = 0; qi < qcnt; ++qi) {
+            const uint16_t code = dtmPlanes[opp][qChild[qi]];
+            if (relevant(code, false)) replies[rcount++] = {qMove[qi], code};
+        }
+        if (!rcount) return 0u;
+        bool dcMissed = false;
+        std::vector<DcLayerEsc> layEscs;
+        auto dc_continues = [&](uint32_t escape, ChaseTargets chased) -> bool {
+            RetroLayout::Position p1;
+            uint64_t idx1 = 0;
+            bool mir1 = false;
+            if (!layout.make_quiet_pos(index, p, escape, p1, idx1, mir1)) return false;
+            const ChaseTargets chased1 = mir1 ? chased.mirrored() : chased;
+            const int oppColor = side ^ 1;
+            DtmReply counters[256];
+            unsigned longest = 0, ccnt = 0;
+            bool sawWaveKBoth = false;
+            constexpr uint16_t kBoth = kDtmChasing | kDtmEscaping;
+            layout.for_each_pseudo_quiet_pos(p1, oppColor, [&](uint8_t g1, uint8_t sl1, int from1, int to1) {
+                const uint64_t c1 = layout.quiet_child_slot(idx1, p1, g1, sl1, to1);
+                if (c1 >= count) return;
+                const uint16_t word = dtmPlanes[side][c1];
+                if (word >= kInvalid || !(word & kDtmPly) || !(word & kDtmWin)) return;
+                const unsigned d = unsigned(word & kDtmPly);
+                if ((word & kBoth) == kBoth && (d == layer || d == layer + 1)) sawWaveKBoth = true;
+                if (d > longest) { longest = d; ccnt = 0; }
+                if (d == longest && (word & kBoth) == kBoth && ccnt < 256)
+                    counters[ccnt++] = {make_move(from1, to1), word};
+            });
+            std::vector<DcLayerP2> curLayP2s;
+            for (unsigned ci = 0; ci < ccnt; ++ci) {
+                const uint32_t reply = counters[ci].move;
+                const ChaseTargets escaped = escaped_chase_targets(p1.board, reply);
+                if (!chased1.overlaps(escaped)) continue;
+                RetroLayout::Position p2;
+                uint64_t idx2 = 0;
+                bool mir2 = false;
+                if (!layout.make_quiet_pos(idx1, p1, reply, p2, idx2, mir2)) continue;
+                const ChaseTargets escaped2 = mir2 ? escaped.mirrored() : escaped;
+                unsigned shortest = kDtmPly + 1, ties = 0;
+                uint32_t tieMoves[256];
+                uint16_t tieWords[256];
+                layout.for_each_pseudo_quiet_pos(p2, side, [&](uint8_t g2, uint8_t sl2, int from2, int to2) {
+                    const uint64_t c2 = SingleStream
+                        ? layout.quiet_child_sym_slot(p2, g2, sl2, to2)
+                        : layout.quiet_child_slot(idx2, p2, g2, sl2, to2);
+                    if (c2 >= count) return;
+                    const uint16_t word = dtmPlanes[opp][c2];
+                    if (word >= kInvalid || !(word & kDtmPly) || (word & kDtmWin)) return;
+                    const unsigned d = unsigned(word & kDtmPly);
+                    if (d > shortest) return;
+                    if (d < shortest) { shortest = d; ties = 0; }
+                    if (ties < 256) {
+                        tieMoves[ties] = make_move(from2, to2);
+                        tieWords[ties] = word;
+                    }
+                    ++ties;
+                });
+                if (shortest > longest || !ties) continue;
+                bool allMatch = true;
+                const unsigned lim = std::min(ties, 256u);
+                for (unsigned ti = 0; ti < lim; ++ti) {
+                    if ((tieWords[ti] & kBoth) != kBoth ||
+                        !escaped2.overlaps(new_chase_targets(p2.board, tieMoves[ti]))) {
+                        allMatch = false;
+                        break;
+                    }
+                }
+                if (allMatch) {
+                    if (dcLayerVec && bestQuiet > layer && shortest == layer) {
+                        curLayP2s.push_back({(Index)idx2, escaped2});
+                        continue;
+                    }
+                    return true;
+                }
+            }
+            if (!curLayP2s.empty()) {
+                layEscs.push_back({(Index)idx1, (uint16_t)longest, std::move(curLayP2s)});
+                return true;
+            }
+            if (sawWaveKBoth) dcMissed = true;
+            return false;
+        };
+        unsigned candidate = dtm_win_candidate_fast(p.board, parent, replies, rcount, thinkDoubleChase, cap != 0, dc_continues);
+        if (cap) candidate = std::min(candidate, cap);
+        if (!layEscs.empty() && dcLayerVec && candidate == bestQuiet + 1) {
+            DcLayerCand cand;
+            cand.idx = index;
+            cand.word = (candidate > kDtmPly) ? 0xFFFFu : uint16_t((parent & ~kDtmPly) | uint16_t(candidate));
+            cand.baseWord = (bestQuiet > distance) ? uint16_t((parent & ~kDtmPly) | uint16_t(bestQuiet)) : 0u;
+            cand.escapes = std::move(layEscs);
+            dcLayerVec->push_back(std::move(cand));
+            return kDtmPly + 2;
+        }
+        if (dcMissed && dcMissedVec) dcMissedVec->push_back(index);
+        return candidate;
+    };
+
+    auto eval_one = [&](auto winTag, auto useBmTag, Index index, int side, unsigned layer,
+                        const uint8_t* changedBm, uint16_t& newWordOut,
+                        std::vector<Index>* dcMissedVec = nullptr,
+                        std::vector<DcLayerCand>* dcLayerVec = nullptr) -> bool {
+        constexpr bool win = decltype(winTag)::value;
+        constexpr bool useBm = decltype(useBmTag)::value;
         const int opp = SingleStream ? 0 : (side ^ 1);
         const uint16_t parent = dtmPlanes[side][index];
         const unsigned distance = unsigned(parent & kDtmPly);
-        if (!relevant(parent, win) || (distance != layer && !(win && distance == layer + 1))) return false;
-        RetroLayout::Position p;
-        layout.decode<true>(index, p);
-        const auto& b = p.board;
-        uint32_t moves[256];
-        DtmReply replies[256];
-        unsigned rcount = 0, bestQuiet = kDtmPly + 1;
-        const int n = layout.gen_pseudo_pos(p, side, moves, 256);
-        for (int j = 0; j < n; ++j) {
-            if (b.sq[move_to(moves[j])]) continue;
-            const uint64_t child = SingleStream ? layout.quiet_child_sym(p, moves[j])
-                                                : layout.quiet_child(index, p, moves[j]);
-            if (child >= count) continue;
-            const uint16_t code = dtmPlanes[opp][child];
-            if (!relevant(code, !win)) continue;
-            replies[rcount++] = {moves[j], code};
-            bestQuiet = std::min(bestQuiet, unsigned(code & kDtmPly));
-        }
-        if (!rcount) return false;
-        unsigned candidate = 0;
-        if (!win) {
-            candidate = dtm_loss_candidate(b, parent, replies, rcount);
+        if (!relevant(parent, win)) return false;
+        if constexpr (!win) {
+            if (distance != layer) return false;
         } else {
-            if (bestQuiet + 1 <= distance) return false;
+            if (distance != layer && distance != layer + 1) return false;
+        }
+        uint8_t* const capMemoData = win ? capMemo.data() : nullptr;
+        uint8_t memoV = 0u;
+        if constexpr (win) {
+            if (capMemoData) {
+                memoV = capMemoData[index];
+                if (memoV >= 2u && memoV <= 254u && unsigned(memoV - 1u) * 2u <= distance) return false;
+            }
+        }
+        const bool hasWinFlags = win && bool(parent & (kDtmEvadingCheck | kDtmEscaping));
+        const bool hasLossFlags = !win && bool(parent & (kDtmChecking | kDtmChasing));
+        const bool needMoves = win ? hasWinFlags : hasLossFlags;
+        RetroLayout::Position p;
+        layout.decode_board_only(index, p);
+
+        uint64_t qChild[256];
+        uint32_t qMove[256];
+        unsigned qcnt = 0;
+        layout.for_each_pseudo_quiet_pos(p, side, [&](uint8_t grp, uint8_t slot, int from, int to) {
+            const uint64_t child = SingleStream ? layout.quiet_child_sym_slot(p, grp, slot, to)
+                                                : layout.quiet_child_slot(index, p, grp, slot, to);
+            if (child >= count) return;
+            if constexpr (useBm) __builtin_prefetch(changedBm + size_t(child >> 3), 0, 1);
+            if (qcnt < 256) {
+                qChild[qcnt] = child;
+                if (needMoves) qMove[qcnt] = make_move(from, to);
+                ++qcnt;
+            }
+        });
+        if (!qcnt) return false;
+        if constexpr (useBm) {
+            bool touchesChanged = false;
+            for (unsigned qi = 0; qi < qcnt; ++qi) {
+                const uint64_t ch = qChild[qi];
+                if (changedBm[size_t(ch >> 3)] & uint8_t(1u << (ch & 7))) {
+                    touchesChanged = true;
+                    break;
+                }
+            }
+            if (!touchesChanged) return false;
+        }
+
+        // Sliding-window prefetch (8 ahead) keeps MLP saturated while avoiding
+        // wasted DRAM bandwidth when win early-exits on the first child with d < distance.
+        constexpr unsigned kPrefAhead = 8;
+        const unsigned initPref = std::min(qcnt, kPrefAhead);
+        for (unsigned pi = 0; pi < initPref; ++pi)
+            prefetch_dtm_plane(dtmPlanes[opp], qChild[pi]);
+
+        unsigned candidate = 0;
+        if constexpr (!win) {
+            unsigned longestQuiet = 0;
+            if (!hasLossFlags) {
+                for (unsigned qi = 0; qi < qcnt; ++qi) {
+                    if (qi + kPrefAhead < qcnt) prefetch_dtm_plane(dtmPlanes[opp], qChild[qi + kPrefAhead]);
+                    const uint16_t code = dtmPlanes[opp][qChild[qi]];
+                    if (!relevant(code, true)) continue;
+                    const unsigned d = unsigned(code & kDtmPly);
+                    if (d > longestQuiet) longestQuiet = d;
+                }
+                if (!longestQuiet || longestQuiet + 1 <= distance) return false;
+                candidate = longestQuiet + 1;
+            } else {
+                // Compact tied-longest replies in-place into qMove/qChild (tieCount <= qi always;
+                // prefetch reads qi + kPrefAhead > qi, so slots <= qi are dead once loaded).
+                unsigned tieCount = 0;
+                for (unsigned qi = 0; qi < qcnt; ++qi) {
+                    if (qi + kPrefAhead < qcnt) prefetch_dtm_plane(dtmPlanes[opp], qChild[qi + kPrefAhead]);
+                    const uint16_t code = dtmPlanes[opp][qChild[qi]];
+                    if (!relevant(code, true)) continue;
+                    const unsigned d = unsigned(code & kDtmPly);
+                    if (d < longestQuiet) continue;
+                    if (d > longestQuiet) { longestQuiet = d; tieCount = 0; }
+                    qMove[tieCount] = qMove[qi];
+                    qChild[tieCount] = code;
+                    ++tieCount;
+                }
+                if (!longestQuiet || longestQuiet + 1 <= distance) return false;
+                candidate = eval_loss_flagged(parent, longestQuiet, p, qMove, qChild, tieCount);
+            }
+        } else {
+            unsigned rcount = 0, bestQuiet = kDtmPly + 1;
+            for (unsigned qi = 0; qi < qcnt; ++qi) {
+                if (qi + kPrefAhead < qcnt) prefetch_dtm_plane(dtmPlanes[opp], qChild[qi + kPrefAhead]);
+                const uint16_t code = dtmPlanes[opp][qChild[qi]];
+                if (!relevant(code, false)) continue;
+                const unsigned d = unsigned(code & kDtmPly);
+                if (d < distance) {
+                    // A quiet loser child with d < layer is permanently frozen forever,
+                    // bounding this winner to <= d + 1 <= layer <= distance in all future waves.
+                    if (d < layer && capMemoData) capMemoData[index] = 2u;
+                    return false;
+                }
+                ++rcount;
+                if (d < bestQuiet) bestQuiet = d;
+            }
+            if (!rcount || bestQuiet + 1 <= distance) return false;
             unsigned cap = 0;
-            if (!captureSummary || !captureSummary->lookup(side, index, cap)) {
-                for (int j = 0; j < n; ++j) {
-                    const int from = move_from(moves[j]), to = move_to(moves[j]);
-                    const uint8_t victim = b.sq[to];
-                    if (!victim) continue;
+            bool hasMeta = false;
+            if (memoV == 1u) {
+                cap = 0;
+            } else if (memoV >= 2u && memoV <= 254u) {
+                cap = unsigned(memoV - 1u) * 2u;
+            } else if (!captureSummary || !captureSummary->lookup(side, index, cap)) {
+                layout.fill_board_meta(p);
+                hasMeta = true;
+                layout.fill_attackers(p, side ^ 1);
+                const auto& b = p.board;
+                layout.for_each_pseudo_cap_pos(p, side, [&](int from, int to, uint8_t victim, uint8_t pt) -> bool {
                     Squares occupied = p.occupied;
                     occupied.toggle(from);
-                    const int king = piece_type(b.sq[from]) == QK ? to : b.kingPos[side];
-                    if (layout.in_check(p, occupied, side, king, to)) continue;
+                    const int king = (pt == QK) ? to : b.kingPos[side];
+                    if (layout.in_check(p, occupied, side, king, to)) return true;
                     const uint16_t code = capture(victim, side ^ 1, p, from, to);
                     if (relevant(code, false)) {
                         const unsigned d = unsigned(code & kDtmPly);
                         const unsigned edge = d + (d & 1u);
-                        cap = cap ? std::min(cap, edge) : edge;
+                        if (!cap || edge < cap) cap = edge;
+                        if (cap <= distance) return false;
                     }
+                    return true;
+                });
+                if (capMemoData) {
+                    uint8_t mv = 1u;
+                    if (cap) mv = (cap <= 506u) ? uint8_t(1u + (cap >> 1)) : 255u;
+                    capMemoData[index] = mv;
                 }
             }
             if (cap && cap <= distance) return false;
-            candidate = dtm_win_candidate(b, side, parent, replies, rcount, thinkDoubleChase, cap != 0, lookup);
-            if (cap) candidate = std::min(candidate, cap);
+            if (!hasWinFlags) {
+                candidate = bestQuiet + 1;
+                if (cap) candidate = std::min(candidate, cap);
+            } else {
+                candidate = eval_win_flagged(index, side, opp, layer, parent, distance, bestQuiet, cap,
+                                             p, hasMeta, qChild, qMove, qcnt, dcMissedVec, dcLayerVec);
+                if (candidate == kDtmPly + 2) return false;
+            }
         }
         if (candidate <= distance) return false;
         if (candidate > kDtmPly) { newWordOut = 0xFFFFu; return true; }
@@ -3342,197 +3630,759 @@ bool refine_repetition_dtm_impl(const RetroLayout& layout,
         return true;
     };
 
-    const size_t bmBytes = (size_t)((count + 7) / 8);
+    using RefClock = std::chrono::steady_clock;
+    const auto tRefStart = RefClock::now();
+    auto tLastLog = tRefStart;
+    const bool doProf = prof_enabled();
+    const bool logProgress = doProf || count >= 5000000ull;
+    const char* noPullEnv = std::getenv("XQ_NO_FUSED_PULL");
+    const bool allowFusedPull = !(noPullEnv && std::strcmp(noPullEnv, "1") == 0);
+    uint64_t pullMult = 8ull;
+    if (const char* pmEnv = std::getenv("XQ_PULL_MULT")) {
+        const long long v = std::atoll(pmEnv);
+        if (v >= 0 && v <= 1024) pullMult = (uint64_t)v;
+    }
+    double profScanMs = 0.0, profPropGenMs = 0.0, profPropExtMs = 0.0;
+    double profEvalLMs = 0.0, profEvalWMs = 0.0, profPullLMs = 0.0, profPullWMs = 0.0;
+    double profFinDcMs = 0.0;
+    uint64_t profFullScans = 0, profDenseLayers = 0, profPullWaves = 0, profPushWaves = 0, profZeroSkips = 0;
+    uint64_t profDcRetryCnt = 0, profDcLayerCnt = 0;
+
+    // Chunked seen bitmap (4096 bits = 512 bytes = 64 uint64_t words per chunk) +
+    // L1-sized dirtyChunk byte map for parallel sorted bitmap extraction (zero std::sort!).
+    const size_t numChunks = (size_t)((count + 4095) / 4096);
+    const size_t bmBytes = numChunks * 512;
     LargeBuf<std::atomic<uint8_t>> seenBm;
     seenBm.allocate(bmBytes, true);
+    LargeBuf<std::atomic<uint8_t>> dirtyChunk;
+    dirtyChunk.allocate(numChunks, true);
+    const size_t propNumBlocks = std::max<size_t>(1, std::min<size_t>(numChunks, size_t(threads) * 8));
+    std::vector<std::vector<Index>> propBlkOut(propNumBlocks);
 
     auto propagate = [&](const std::vector<Index>& changed, int side, bool win, unsigned layer,
                          std::vector<Index>& pending) {
         pending.clear();
         const size_t n = changed.size();
+        const uint16_t winLo = (uint16_t)(kDtmWin | layer);
+        auto matches = [&](uint16_t code) -> bool {
+            if (!win) return (code & (kDtmWin | kDtmPly)) == layer;
+            return code < kInvalid && uint16_t((code & (kDtmWin | kDtmPly)) - winLo) <= 1u;
+        };
+        const auto tGen0 = doProf ? RefClock::now() : RefClock::time_point{};
         if (n < 512 || threads <= 1) {
             for (const auto index : changed) {
                 auto emit = [&](Index pred) {
-                    const uint16_t code = dtmPlanes[side][pred];
-                    const unsigned d = unsigned(code & kDtmPly);
-                    if (relevant(code, win) && (d == layer || (win && d == layer + 1)))
-                        pending.push_back(pred);
+                    if (matches(dtmPlanes[side][pred])) pending.push_back(pred);
                 };
                 if (SingleStream) layout.predecessors_sym(index, emit);
                 else layout.predecessors(index, side, emit);
             }
             std::sort(pending.begin(), pending.end());
             pending.erase(std::unique(pending.begin(), pending.end()), pending.end());
+            if (doProf) profPropGenMs += std::chrono::duration<double, std::milli>(RefClock::now() - tGen0).count();
             return;
         }
-        std::vector<std::vector<Index>> local(threads);
+
+        auto* const seenPtr = seenBm.data();
+        auto* const dirtyPtr = dirtyChunk.data();
+        std::vector<size_t> addedPerThread(threads, 0);
         std::atomic<size_t> next{0};
         parallel_workers(threads, [&](int tid) {
-            auto& out = local[tid];
             constexpr size_t batch = 256;
+            constexpr size_t kBuf = 32;
+            Index cand[kBuf];
+            Index hits[kBuf];
+            size_t nc = 0;
+            size_t localAdded = 0;
+            auto flush_cands = [&]() {
+                size_t nh = 0;
+                for (size_t i = 0; i < nc; ++i) {
+                    const Index pred = cand[i];
+                    if (matches(dtmPlanes[side][pred])) hits[nh++] = pred;
+                }
+                nc = 0;
+                for (size_t i = 0; i < nh; ++i) {
+                    const Index pred = hits[i];
+                    const size_t bi = size_t(pred >> 3);
+                    const uint8_t bit = uint8_t(1u << (pred & 7));
+                    if (seenPtr[bi].load(std::memory_order_relaxed) & bit) continue;
+                    if ((seenPtr[bi].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+                        const size_t ci = size_t(pred >> 12);
+                        if (!dirtyPtr[ci].load(std::memory_order_relaxed))
+                            dirtyPtr[ci].store(1, std::memory_order_relaxed);
+                        ++localAdded;
+                    }
+                }
+            };
+            auto emit = [&](Index pred) {
+                if (seenPtr[size_t(pred >> 3)].load(std::memory_order_relaxed) & uint8_t(1u << (pred & 7)))
+                    return;
+                prefetch_dtm_plane(dtmPlanes[side], pred);
+                cand[nc++] = pred;
+                if (nc == kBuf) flush_cands();
+            };
             for (size_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < n;) {
                 const size_t stop = std::min(n, start + batch);
                 for (size_t k = start; k < stop; ++k) {
-                    auto emit = [&](Index pred) {
-                        const uint16_t code = dtmPlanes[side][pred];
-                        const unsigned d = unsigned(code & kDtmPly);
-                        if (relevant(code, win) && (d == layer || (win && d == layer + 1)) &&
-                            bm_atomic_set(seenBm.data(), pred))
-                            out.push_back(pred);
-                    };
                     if (SingleStream) layout.predecessors_sym(changed[k], emit);
                     else layout.predecessors(changed[k], side, emit);
                 }
             }
+            if (nc) flush_cands();
+            addedPerThread[tid] = localAdded;
         });
-        for (int t = 0; t < threads; ++t)
-            pending.insert(pending.end(), local[t].begin(), local[t].end());
-        for (Index p : pending) seenBm[p >> 3].store(0, std::memory_order_relaxed);
-        std::sort(pending.begin(), pending.end());
+
+        const auto tExt0 = doProf ? RefClock::now() : RefClock::time_point{};
+        if (doProf) profPropGenMs += std::chrono::duration<double, std::milli>(tExt0 - tGen0).count();
+
+        size_t totalAdded = 0;
+        for (int t = 0; t < threads; ++t) totalAdded += addedPerThread[t];
+        if (!totalAdded) return;
+
+        // Parallel sorted extraction from seenBm (clears seenBm & dirtyChunk sequentially in-place).
+        uint8_t* const rawSeen = reinterpret_cast<uint8_t*>(seenPtr);
+        uint8_t* const rawDirty = reinterpret_cast<uint8_t*>(dirtyPtr);
+        std::atomic<size_t> nextBlk{0};
+        parallel_workers(threads, [&](int) {
+            for (size_t blk; (blk = nextBlk.fetch_add(1, std::memory_order_relaxed)) < propNumBlocks;) {
+                const size_t cLo = (blk * numChunks) / propNumBlocks;
+                const size_t cHi = ((blk + 1) * numChunks) / propNumBlocks;
+                auto& out = propBlkOut[blk];
+                out.clear();
+                for (size_t c = cLo; c < cHi; ++c) {
+                    if (!rawDirty[c]) continue;
+                    rawDirty[c] = 0;
+                    uint8_t* const chunkBase = rawSeen + c * 512;
+                    const uint64_t bitBase = uint64_t(c) << 12;
+                    for (size_t wi = 0; wi < 64; ++wi) {
+                        uint64_t w = 0;
+                        std::memcpy(&w, chunkBase + wi * 8, 8);
+                        if (!w) continue;
+                        std::memset(chunkBase + wi * 8, 0, 8);
+                        const uint64_t wordBase = bitBase + (uint64_t(wi) << 6);
+                        while (w) {
+                            const unsigned b = (unsigned)__builtin_ctzll(w);
+                            out.push_back((Index)(wordBase + b));
+                            w &= w - 1;
+                        }
+                    }
+                }
+            }
+        });
+        std::vector<size_t> blkOff(propNumBlocks + 1, 0);
+        for (size_t b = 0; b < propNumBlocks; ++b) blkOff[b + 1] = blkOff[b] + propBlkOut[b].size();
+        pending.resize(blkOff[propNumBlocks]);
+        if (blkOff[propNumBlocks] >= 4096) {
+            std::atomic<size_t> nextCopy{0};
+            parallel_workers(threads, [&](int) {
+                for (size_t blk; (blk = nextCopy.fetch_add(1, std::memory_order_relaxed)) < propNumBlocks;) {
+                    const size_t sz = propBlkOut[blk].size();
+                    if (sz) std::memcpy(pending.data() + blkOff[blk], propBlkOut[blk].data(), sz * sizeof(Index));
+                }
+            });
+        } else {
+            for (size_t blk = 0; blk < propNumBlocks; ++blk) {
+                const size_t sz = propBlkOut[blk].size();
+                if (sz) std::memcpy(pending.data() + blkOff[blk], propBlkOut[blk].data(), sz * sizeof(Index));
+            }
+        }
+        if (doProf) profPropExtMs += std::chrono::duration<double, std::milli>(RefClock::now() - tExt0).count();
     };
 
     const uint64_t refineDenseCut = std::min<uint64_t>(
-        std::max<uint64_t>(4096, count / 256ull),
+        std::max<uint64_t>(8192, count / 64ull),
         sizeof(Index) == 8 ? (4ull << 20) : (8ull << 20));
     const uint64_t refineWindowCap = std::min<uint64_t>(
-        std::max<uint64_t>(16384, count / 64ull),
-        sizeof(Index) == 8 ? (16ull << 20) : (32ull << 20));
+        std::max<uint64_t>(65536, count / 16ull),
+        sizeof(Index) == 8 ? (8ull << 20) : (16ull << 20));
+
+    struct RefUp { Index idx; uint16_t word; };
+    std::vector<std::vector<RefUp>> evalUps(threads);
 
     for (int winner = 0; winner < kStreams; ++winner) {
         const int loser = SingleStream ? 0 : (winner ^ 1);
-        std::vector<uint64_t> layerCount(kDtmPly + 1, 0);
+        std::vector<uint64_t> liveLossCount(kDtmPly + 1, 0);
+        std::vector<uint64_t> liveWinCount(kDtmPly + 1, 0);
         unsigned maxDistance = 0;
 
-        // Pass 1: count losses per distance (16 KiB) instead of allocating a 200+ GiB global losses vector!
+        // Pass 1: count exact live losses & wins per distance (32 KiB) for O(1)
+        // zero-target short-circuits and adaptive Push vs Fused-Pull switching.
         {
-            struct LocCnt { uint64_t cnt[kDtmPly + 1]{}; unsigned maxD = 0; };
+            const auto t0 = doProf ? RefClock::now() : RefClock::time_point{};
+            struct LocCnt {
+                uint64_t lossCnt[kDtmPly + 1]{};
+                uint64_t winCnt[kDtmPly + 1]{};
+                unsigned maxD = 0;
+            };
             std::vector<LocCnt> locs(threads);
-            std::atomic<uint64_t> next{0};
-            parallel_workers(threads, [&](int tid) {
-                auto& L = locs[tid];
-                constexpr uint64_t batch = 8192;
-                const auto& arr = dtmPlanes[loser];
-                for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
-                    const uint64_t stop = std::min(count, start + batch);
-                    for (uint64_t i = start; i < stop; ++i) {
-                        const uint16_t code = arr[i];
-                        if (!relevant(code, false)) continue;
-                        const unsigned d = unsigned(code & kDtmPly);
-                        if (d >= 3) ++L.cnt[d];
-                        if (d > L.maxD) L.maxD = d;
+            if (SingleStream) {
+                std::atomic<uint64_t> next{0};
+                parallel_workers(threads, [&](int tid) {
+                    auto& L = locs[tid];
+                    constexpr uint64_t batch = 8192;
+                    const auto& arr = dtmPlanes[0];
+                    for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                        const uint64_t stop = std::min(count, start + batch);
+                        for (uint64_t i = start; i < stop; ++i) {
+                            const uint16_t code = arr[i];
+                            if (code >= kInvalid) continue;
+                            const unsigned d = unsigned(code & kDtmPly);
+                            if (!d) continue;
+                            if (code & kDtmWin) {
+                                ++L.winCnt[d];
+                            } else {
+                                ++L.lossCnt[d];
+                                if (d > L.maxD) L.maxD = d;
+                            }
+                        }
                     }
-                }
-            });
+                });
+            } else {
+                std::atomic<uint64_t> next{0};
+                parallel_workers(threads, [&](int tid) {
+                    auto& L = locs[tid];
+                    constexpr uint64_t batch = 8192;
+                    const auto& arrL = dtmPlanes[loser];
+                    const auto& arrW = dtmPlanes[winner];
+                    for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                        const uint64_t stop = std::min(count, start + batch);
+                        for (uint64_t i = start; i < stop; ++i) {
+                            const uint16_t cL = arrL[i];
+                            if (relevant(cL, false)) {
+                                const unsigned d = unsigned(cL & kDtmPly);
+                                ++L.lossCnt[d];
+                                if (d > L.maxD) L.maxD = d;
+                            }
+                            const uint16_t cW = arrW[i];
+                            if (relevant(cW, true)) ++L.winCnt[unsigned(cW & kDtmPly)];
+                        }
+                    }
+                });
+            }
             for (int t = 0; t < threads; ++t) {
                 if (locs[t].maxD > maxDistance) maxDistance = locs[t].maxD;
-                for (unsigned d = 3; d <= kDtmPly; ++d) layerCount[d] += locs[t].cnt[d];
+                for (unsigned d = 1; d <= kDtmPly; ++d) {
+                    liveLossCount[d] += locs[t].lossCnt[d];
+                    liveWinCount[d] += locs[t].winCnt[d];
+                }
+            }
+            if (doProf) {
+                profScanMs += std::chrono::duration<double, std::milli>(RefClock::now() - t0).count();
+                ++profFullScans;
             }
         }
 
-        // Bounded sparse window cache (<= refineWindowCap entries total, max ~128 MiB!).
+        // Bounded sparse window cache (<= refineWindowCap entries total).
+        // Any layer with 0 initial entries (including all future layers > maxDistance)
+        // is already complete as an empty bucket, so newly pushed refined losses are
+        // auto-cached without triggering full-table rescans!
         std::vector<std::vector<Index>> sparseBuckets(kDtmPly + 1);
         std::vector<bool> cached(kDtmPly + 1, false);
+        uint64_t cachedTotal = 0;
+        for (unsigned d = 3; d <= kDtmPly; ++d)
+            if (liveLossCount[d] == 0) cached[d] = true;
+        std::vector<std::vector<Index>> evalDcBuf(threads);
+        std::vector<std::vector<DcLayerCand>> evalDcLayerBuf(threads);
+        std::vector<std::vector<Index>> recheckAtLayer(kDtmPly + 1);
         std::vector<Index> changed, pending;
 
         auto record_refined_loss = [&](unsigned nd, Index idx) {
-            ++layerCount[nd];
-            if (cached[nd]) {
-                sparseBuckets[nd].push_back(idx);
-                if (sparseBuckets[nd].size() >= refineDenseCut) {
+            ++liveLossCount[nd];
+            if (!cached[nd]) return;
+            sparseBuckets[nd].push_back(idx);
+            ++cachedTotal;
+            if (sparseBuckets[nd].size() >= refineDenseCut) {
+                cachedTotal -= sparseBuckets[nd].size();
+                cached[nd] = false;
+                std::vector<Index>().swap(sparseBuckets[nd]);
+                return;
+            }
+            if (cachedTotal > refineWindowCap) {
+                for (unsigned ev = kDtmPly; ev > nd; --ev) {
+                    if (cached[ev] && !sparseBuckets[ev].empty()) {
+                        cachedTotal -= sparseBuckets[ev].size();
+                        cached[ev] = false;
+                        std::vector<Index>().swap(sparseBuckets[ev]);
+                        if (cachedTotal <= refineWindowCap) return;
+                    }
+                }
+                if (cachedTotal > refineWindowCap) {
+                    cachedTotal -= sparseBuckets[nd].size();
                     cached[nd] = false;
                     std::vector<Index>().swap(sparseBuckets[nd]);
                 }
             }
         };
 
+        auto commit_update = [&](Index idx, uint16_t word, int side, bool win) -> bool {
+            if (word == 0xFFFFu) { maxDistance = kDtmPly + 1; return false; }
+            const unsigned oldD = unsigned(dtmPlanes[side][idx] & kDtmPly);
+            dtmPlanes[side][idx] = word;
+            const unsigned nd = unsigned(word & kDtmPly);
+            if (nd > maxDistance) maxDistance = nd;
+            changed.push_back(idx);
+            if (!win) {
+                if (liveLossCount[oldD] > 0) --liveLossCount[oldD];
+                record_refined_loss(nd, idx);
+            } else {
+                if (liveWinCount[oldD] > 0) --liveWinCount[oldD];
+                ++liveWinCount[nd];
+            }
+            return true;
+        };
+
         for (unsigned layer = 3; layer <= maxDistance; ++layer) {
-            if (layer > kDtmPly) return false;
-            if (!cached[layer] && layerCount[layer] == 0) continue;
+            if (layer > kDtmPly) { capMemo.reset(); return false; }
+            if (liveLossCount[layer] == 0 && recheckAtLayer[layer].empty()) {
+                if (cached[layer]) {
+                    cachedTotal -= sparseBuckets[layer].size();
+                    std::vector<Index>().swap(sparseBuckets[layer]);
+                    cached[layer] = false;
+                }
+                continue;
+            }
+            if (cached[layer] && sparseBuckets[layer].empty() && recheckAtLayer[layer].empty()) {
+                cached[layer] = false;
+                continue;
+            }
+
+            if (logProgress) {
+                const auto now = RefClock::now();
+                if (std::chrono::duration<double>(now - tLastLog).count() >= 5.0) {
+                    const double elapsed = std::chrono::duration<double>(now - tRefStart).count();
+                    std::fprintf(stderr, "[prof] dtm-ref side=%d layer=%u/%u (%.1fs)\n",
+                                 winner, layer, maxDistance, elapsed);
+                    std::fflush(stderr);
+                    tLastLog = now;
+                }
+            }
+
+            // Post-commit double-chase finalizer:
+            // 1. Re-evaluate winners where dc_continues missed during the parallel snapshot wave
+            //    (eliminates Jacobi order-dependent misses).
+            // 2. For winners whose dc_continues jumped past `layer` (`bestQuiet > layer`) relying on
+            //    a `c2` child at `layer`, verify only whether that `c2` became stale after this wave's
+            //    winner commits and exposed a non-chasing tie at `freshShortest > layer` (eliminating
+            //    stale-c2 +1 mirages without disturbing same-wave snapshot semantics on non-stale c2).
+            auto finalize_dc = [&](int side) {
+                if (!thinkDoubleChase || maxDistance > kDtmPly) return;
+                const auto tDc0 = doProf ? RefClock::now() : RefClock::time_point{};
+                const int opp = SingleStream ? 0 : (side ^ 1);
+                constexpr uint16_t kBoth = kDtmChasing | kDtmEscaping;
+                std::vector<Index> dcRetry;
+                std::vector<DcLayerCand> dcLayer;
+                for (int t = 0; t < threads; ++t) {
+                    if (!evalDcBuf[t].empty())
+                        dcRetry.insert(dcRetry.end(), evalDcBuf[t].begin(), evalDcBuf[t].end());
+                    if (!evalDcLayerBuf[t].empty())
+                        dcLayer.insert(dcLayer.end(),
+                                       std::make_move_iterator(evalDcLayerBuf[t].begin()),
+                                       std::make_move_iterator(evalDcLayerBuf[t].end()));
+                }
+                if (dcRetry.empty() && dcLayer.empty()) return;
+                if (doProf) {
+                    profDcRetryCnt += dcRetry.size();
+                    profDcLayerCnt += dcLayer.size();
+                }
+                std::vector<Index> nextRetry;
+                auto run_retry = [&]() {
+                    while (!dcRetry.empty() && maxDistance <= kDtmPly) {
+                        bool anyNewKBoth = false;
+                        nextRetry.clear();
+                        const size_t nr = dcRetry.size();
+                        if (nr >= 256 && threads > 1) {
+                            std::atomic<size_t> next{0};
+                            parallel_workers(threads, [&](int tid) {
+                                auto& u = evalUps[tid];
+                                auto& dcb = evalDcBuf[tid];
+                                auto& ldb = evalDcLayerBuf[tid];
+                                u.clear(); dcb.clear(); ldb.clear();
+                                constexpr size_t batch = 64;
+                                for (size_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < nr;) {
+                                    const size_t stop = std::min(nr, start + batch);
+                                    for (size_t k = start; k < stop; ++k) {
+                                        uint16_t nw = 0;
+                                        if (eval_one(std::true_type{}, std::false_type{}, dcRetry[k], side, layer, nullptr, nw, &dcb, &ldb))
+                                            u.push_back({dcRetry[k], nw});
+                                    }
+                                }
+                            });
+                            for (int t = 0; t < threads; ++t) {
+                                for (const auto& u : evalUps[t]) {
+                                    if (!commit_update(u.idx, u.word, side, true)) return;
+                                    if ((u.word & kBoth) == kBoth) anyNewKBoth = true;
+                                }
+                                if (maxDistance > kDtmPly) return;
+                                if (!evalDcBuf[t].empty())
+                                    nextRetry.insert(nextRetry.end(), evalDcBuf[t].begin(), evalDcBuf[t].end());
+                                if (!evalDcLayerBuf[t].empty())
+                                    dcLayer.insert(dcLayer.end(),
+                                                   std::make_move_iterator(evalDcLayerBuf[t].begin()),
+                                                   std::make_move_iterator(evalDcLayerBuf[t].end()));
+                            }
+                        } else {
+                            for (const Index idx : dcRetry) {
+                                uint16_t nw = 0;
+                                if (eval_one(std::true_type{}, std::false_type{}, idx, side, layer, nullptr, nw, &nextRetry, &dcLayer)) {
+                                    if (!commit_update(idx, nw, side, true)) return;
+                                    if ((nw & kBoth) == kBoth) anyNewKBoth = true;
+                                }
+                            }
+                        }
+                        if (!anyNewKBoth) break;
+                        dcRetry.swap(nextRetry);
+                    }
+                };
+                if (!changed.empty() && !dcRetry.empty()) {
+                    bool anyKBoth = false;
+                    for (const Index ci : changed) {
+                        if ((dtmPlanes[side][ci] & kBoth) == kBoth) { anyKBoth = true; break; }
+                    }
+                    if (anyKBoth) run_retry();
+                }
+                if (!dcLayer.empty() && maxDistance <= kDtmPly) {
+                    std::sort(dcLayer.begin(), dcLayer.end(),
+                              [](const DcLayerCand& a, const DcLayerCand& b) { return a.idx < b.idx; });
+                    // Pre-commit guaranteed baseWord (>= layer+1) for all dcLayer entries first
+                    // so loser_fresh_at_layer sees every same-wave winner bump deterministically
+                    // regardless of thread or index order.
+                    bool anyLayerKBoth = false;
+                    for (const auto& cand : dcLayer) {
+                        if (cand.baseWord) {
+                            const unsigned curD = unsigned(dtmPlanes[side][cand.idx] & kDtmPly);
+                            const unsigned baseD = unsigned(cand.baseWord & kDtmPly);
+                            if (baseD > curD) {
+                                if (!commit_update(cand.idx, cand.baseWord, side, true)) return;
+                                if ((cand.baseWord & kBoth) == kBoth) anyLayerKBoth = true;
+                            }
+                        }
+                    }
+                    for (const auto& cand : dcLayer) {
+                        bool staleMirage = false;
+                        unsigned recheckL = 0;
+                        const int oppColor = side ^ 1;
+                        for (const auto& esc : cand.escapes) {
+                            if (staleMirage) break;
+                            // Check if a non-counter (non-kBoth) reply of p1 already bumped above
+                            // p1Dist during this wave, superseding the counter-chase p2s.
+                            {
+                                RetroLayout::Position p1;
+                                layout.decode_board_only(esc.p1Idx, p1);
+                                layout.for_each_pseudo_quiet_pos(p1, oppColor, [&](uint8_t g1, uint8_t sl1, int, int to1) {
+                                    if (staleMirage) return;
+                                    const uint64_t c1 = SingleStream
+                                        ? layout.quiet_child_sym_slot(p1, g1, sl1, to1)
+                                        : layout.quiet_child_slot(esc.p1Idx, p1, g1, sl1, to1);
+                                    if (c1 >= count) return;
+                                    const uint16_t w = dtmPlanes[side][c1];
+                                    if (w >= kInvalid || !(w & kDtmPly) || !(w & kDtmWin)) return;
+                                    const unsigned d = unsigned(w & kDtmPly);
+                                    if (d > esc.p1Dist && (w & kBoth) != kBoth) {
+                                        staleMirage = true;
+                                        if (d > layer && d <= kDtmPly) recheckL = d;
+                                    }
+                                });
+                                if (staleMirage) break;
+                            }
+                            // Escape continues iff AT LEAST ONE counter-chase p2 still holds.
+                            bool anyP2Holds = false;
+                            unsigned escRecheckL = 0;
+                            for (const auto& p2Rec : esc.p2s) {
+                                RetroLayout::Position p2;
+                                layout.decode<false>(p2Rec.p2Idx, p2);
+                                bool anyStale = false;
+                                unsigned freshShortest = kDtmPly + 1, freshTies = 0;
+                                uint32_t freshMoves[256];
+                                uint16_t freshWords[256];
+                                layout.for_each_pseudo_quiet_pos(p2, side, [&](uint8_t g2, uint8_t sl2, int from2, int to2) {
+                                    const uint64_t c2 = SingleStream
+                                        ? layout.quiet_child_sym_slot(p2, g2, sl2, to2)
+                                        : layout.quiet_child_slot(p2Rec.p2Idx, p2, g2, sl2, to2);
+                                    if (c2 >= count) return;
+                                    uint16_t w = dtmPlanes[opp][c2];
+                                    if (w >= kInvalid || !(w & kDtmPly) || (w & kDtmWin)) return;
+                                    unsigned d = unsigned(w & kDtmPly);
+                                    if (d == layer) {
+                                        uint16_t fw = 0;
+                                        if (loser_fresh_at_layer((Index)c2, opp, layer, fw)) {
+                                            anyStale = true;
+                                            if (fw == 0xFFFFu) return;
+                                            w = fw;
+                                            d = unsigned(w & kDtmPly);
+                                        }
+                                    }
+                                    if (d > freshShortest) return;
+                                    if (d < freshShortest) { freshShortest = d; freshTies = 0; }
+                                    if (freshTies < 256) {
+                                        freshMoves[freshTies] = make_move(from2, to2);
+                                        freshWords[freshTies] = w;
+                                    }
+                                    ++freshTies;
+                                });
+                                bool p2Holds = true;
+                                if (anyStale) {
+                                    bool freshAllMatch = freshTies > 0;
+                                    const unsigned lim = std::min(freshTies, 256u);
+                                    for (unsigned ti = 0; ti < lim && freshAllMatch; ++ti) {
+                                        if ((freshWords[ti] & kBoth) != kBoth ||
+                                            !p2Rec.p2Esc.overlaps(new_chase_targets(p2.board, freshMoves[ti])))
+                                            freshAllMatch = false;
+                                    }
+                                    if (!freshAllMatch) {
+                                        p2Holds = false;
+                                        if (freshShortest > layer && freshShortest <= kDtmPly &&
+                                            (!escRecheckL || freshShortest < escRecheckL))
+                                            escRecheckL = freshShortest;
+                                    }
+                                }
+                                if (p2Holds) {
+                                    anyP2Holds = true;
+                                    break;
+                                }
+                            }
+                            if (!anyP2Holds) {
+                                staleMirage = true;
+                                if (escRecheckL) recheckL = escRecheckL;
+                            }
+                        }
+                        if (!staleMirage) {
+                            const unsigned curD = unsigned(dtmPlanes[side][cand.idx] & kDtmPly);
+                            const unsigned newD = (cand.word == 0xFFFFu) ? (kDtmPly + 1) : unsigned(cand.word & kDtmPly);
+                            if (newD > curD) {
+                                if (!commit_update(cand.idx, cand.word, side, true)) return;
+                                if ((cand.word & kBoth) == kBoth) anyLayerKBoth = true;
+                            }
+                        } else if (recheckL > layer && recheckL <= kDtmPly) {
+                            recheckAtLayer[recheckL].push_back(cand.idx);
+                            if (recheckL > maxDistance) maxDistance = recheckL;
+                        }
+                    }
+                    if (anyLayerKBoth && !dcRetry.empty()) run_retry();
+                }
+                if (doProf) profFinDcMs += std::chrono::duration<double, std::milli>(RefClock::now() - tDc0).count();
+            };
 
             auto eval = [&](const std::vector<Index>& work, int side, bool win) {
+                const auto t0 = doProf ? RefClock::now() : RefClock::time_point{};
                 changed.clear();
                 const size_t n = work.size();
-                if (!win && n >= 1024 && threads > 1) {
-                    struct Up { Index idx; uint16_t word; };
-                    std::vector<std::vector<Up>> ups(threads);
+                if (win && allowCapMemo && !capMemo.data() && n >= 64)
+                    capMemo.allocate((size_t)count, true);
+                uint8_t* const capMemoData = win ? capMemo.data() : nullptr;
+                const bool trackDc = win && thinkDoubleChase;
+                const size_t parThresh = win ? 256u : 1024u;
+                if (n >= parThresh && threads > 1) {
                     std::atomic<size_t> next{0};
+                    const size_t batch = win ? 64u : 256u;
                     parallel_workers(threads, [&](int tid) {
-                        auto& u = ups[tid];
-                        constexpr size_t batch = 256;
+                        auto& u = evalUps[tid];
+                        auto* const dcbPtr = trackDc ? &evalDcBuf[tid] : nullptr;
+                        auto* const ldbPtr = trackDc ? &evalDcLayerBuf[tid] : nullptr;
+                        u.clear();
+                        if (trackDc) { dcbPtr->clear(); ldbPtr->clear(); }
                         for (size_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < n;) {
                             const size_t stop = std::min(n, start + batch);
                             for (size_t k = start; k < stop; ++k) {
+                                if (k + 4 < stop) {
+                                    const Index nxt = work[k + 4];
+                                    prefetch_dtm_plane(dtmPlanes[side], nxt);
+                                    if (capMemoData) __builtin_prefetch(capMemoData + nxt, 0, 0);
+                                }
                                 uint16_t nw = 0;
-                                if (eval_one(work[k], side, false, layer, nw)) u.push_back({work[k], nw});
+                                const bool ok = win
+                                    ? eval_one(std::true_type{}, std::false_type{}, work[k], side, layer, nullptr, nw, dcbPtr, ldbPtr)
+                                    : eval_one(std::false_type{}, std::false_type{}, work[k], side, layer, nullptr, nw);
+                                if (ok) u.push_back({work[k], nw});
                             }
                         }
                     });
                     for (int t = 0; t < threads; ++t) {
-                        for (const auto& u : ups[t]) {
-                            if (u.word == 0xFFFFu) { maxDistance = kDtmPly + 1; return; }
-                            dtmPlanes[side][u.idx] = u.word;
-                            const unsigned nd = unsigned(u.word & kDtmPly);
-                            if (nd > maxDistance) maxDistance = nd;
-                            changed.push_back(u.idx);
-                            record_refined_loss(nd, u.idx);
+                        for (const auto& u : evalUps[t]) {
+                            if (!commit_update(u.idx, u.word, side, win)) break;
+                        }
+                        if (maxDistance > kDtmPly) break;
+                    }
+                    if (trackDc) finalize_dc(side);
+                } else {
+                    auto* const dcbPtr = trackDc ? &evalDcBuf[0] : nullptr;
+                    auto* const ldbPtr = trackDc ? &evalDcLayerBuf[0] : nullptr;
+                    if (trackDc) {
+                        for (int t = 0; t < threads; ++t) {
+                            evalDcBuf[t].clear();
+                            evalDcLayerBuf[t].clear();
                         }
                     }
-                    return;
+                    for (const auto i : work) {
+                        uint16_t nw = 0;
+                        const bool ok = win
+                            ? eval_one(std::true_type{}, std::false_type{}, i, side, layer, nullptr, nw, dcbPtr, ldbPtr)
+                            : eval_one(std::false_type{}, std::false_type{}, i, side, layer, nullptr, nw);
+                        if (ok && !commit_update(i, nw, side, win)) break;
+                    }
+                    if (trackDc) finalize_dc(side);
                 }
-                for (const auto i : work) {
-                    uint16_t nw = 0;
-                    if (!eval_one(i, side, win, layer, nw)) continue;
-                    if (nw == 0xFFFFu) { maxDistance = kDtmPly + 1; return; }
-                    dtmPlanes[side][i] = nw;
-                    const unsigned nd = unsigned(nw & kDtmPly);
-                    if (nd > maxDistance) maxDistance = nd;
-                    changed.push_back(i);
-                    if (!win) record_refined_loss(nd, i);
+                if (doProf) {
+                    const double ms = std::chrono::duration<double, std::milli>(RefClock::now() - t0).count();
+                    if (win) profEvalWMs += ms;
+                    else profEvalLMs += ms;
                 }
             };
 
-            if (!cached[layer] && layerCount[layer] >= refineDenseCut) {
-                // Dense layer: parallel linear scan of dtmPlanes[loser] (zero bucket memory!).
+            // Direction-optimizing Fused Pull: when `changed` is large relative to the
+            // remaining targets at `layer`, mark `changed` into L3-resident `seenBm` and
+            // stream `dtmPlanes[side]` linearly, evaluating only positions with a quiet
+            // child in `seenBm` (100% identical to propagate+eval, zero reverse DRAM scatter!).
+            auto eval_fused_pull = [&](int side, bool win) {
+                const auto t0 = doProf ? RefClock::now() : RefClock::time_point{};
+                const size_t nSrc = changed.size();
+                if (win && allowCapMemo && !capMemo.data())
+                    capMemo.allocate((size_t)count, true);
+                const bool trackDc = win && thinkDoubleChase;
+                auto* const seenPtr = seenBm.data();
+                auto* const dirtyPtr = dirtyChunk.data();
+                {
+                    std::atomic<size_t> next{0};
+                    parallel_workers(threads, [&](int) {
+                        constexpr size_t batch = 2048;
+                        for (size_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < nSrc;) {
+                            const size_t stop = std::min(nSrc, start + batch);
+                            for (size_t k = start; k < stop; ++k) {
+                                const Index idx = changed[k];
+                                const size_t bi = size_t(idx >> 3);
+                                const uint8_t bit = uint8_t(1u << (idx & 7));
+                                seenPtr[bi].fetch_or(bit, std::memory_order_relaxed);
+                                const size_t ci = size_t(idx >> 12);
+                                if (!dirtyPtr[ci].load(std::memory_order_relaxed))
+                                    dirtyPtr[ci].store(1, std::memory_order_relaxed);
+                            }
+                        }
+                    });
+                }
                 changed.clear();
-                struct Up { Index idx; uint16_t word; };
-                std::vector<std::vector<Up>> ups(threads);
+                const uint8_t* const rawSeen = reinterpret_cast<const uint8_t*>(seenPtr);
+                const uint8_t* const capMemoRO = win ? capMemo.data() : nullptr;
+                const uint16_t winLo = (uint16_t)(kDtmWin | layer);
+                const auto& arr = dtmPlanes[side];
+                {
+                    std::atomic<uint64_t> next{0};
+                    parallel_workers(threads, [&](int tid) {
+                        auto& u = evalUps[tid];
+                        auto* const dcbPtr = trackDc ? &evalDcBuf[tid] : nullptr;
+                        auto* const ldbPtr = trackDc ? &evalDcLayerBuf[tid] : nullptr;
+                        u.clear();
+                        if (trackDc) { dcbPtr->clear(); ldbPtr->clear(); }
+                        constexpr uint64_t batch = 4096;
+                        for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
+                            const uint64_t stop = std::min(count, start + batch);
+                            if (!win) {
+                                for (uint64_t i = start; i < stop; ++i) {
+                                    const uint16_t code = arr[i];
+                                    if ((code & (kDtmWin | kDtmPly)) != layer) continue;
+                                    uint16_t nw = 0;
+                                    if (eval_one(std::false_type{}, std::true_type{}, (Index)i, side, layer, rawSeen, nw))
+                                        u.push_back({(Index)i, nw});
+                                }
+                            } else {
+                                for (uint64_t i = start; i < stop; ++i) {
+                                    const uint16_t code = arr[i];
+                                    if (code >= kInvalid || uint16_t((code & (kDtmWin | kDtmPly)) - winLo) > 1u)
+                                        continue;
+                                    if (capMemoRO) {
+                                        const uint8_t mv = capMemoRO[i];
+                                        if (mv >= 2u && mv <= 254u && unsigned(mv - 1u) * 2u <= unsigned(code & kDtmPly))
+                                            continue;
+                                    }
+                                    uint16_t nw = 0;
+                                    if (eval_one(std::true_type{}, std::true_type{}, (Index)i, side, layer, rawSeen, nw, dcbPtr, ldbPtr))
+                                        u.push_back({(Index)i, nw});
+                                }
+                            }
+                        }
+                    });
+                }
+                // Clear seenBm & dirtyChunk in parallel (only dirty chunks!).
+                {
+                    uint8_t* const rawSeenMut = reinterpret_cast<uint8_t*>(seenPtr);
+                    uint8_t* const rawDirtyMut = reinterpret_cast<uint8_t*>(dirtyPtr);
+                    std::atomic<size_t> nextBlk{0};
+                    parallel_workers(threads, [&](int) {
+                        for (size_t blk; (blk = nextBlk.fetch_add(1, std::memory_order_relaxed)) < propNumBlocks;) {
+                            const size_t cLo = (blk * numChunks) / propNumBlocks;
+                            const size_t cHi = ((blk + 1) * numChunks) / propNumBlocks;
+                            for (size_t c = cLo; c < cHi; ++c) {
+                                if (!rawDirtyMut[c]) continue;
+                                rawDirtyMut[c] = 0;
+                                std::memset(rawSeenMut + c * 512, 0, 512);
+                            }
+                        }
+                    });
+                }
+                for (int t = 0; t < threads; ++t) {
+                    for (const auto& u : evalUps[t]) {
+                        if (!commit_update(u.idx, u.word, side, win)) break;
+                    }
+                    if (maxDistance > kDtmPly) break;
+                }
+                if (trackDc) finalize_dc(side);
+                if (doProf) {
+                    const double ms = std::chrono::duration<double, std::milli>(RefClock::now() - t0).count();
+                    if (win) profPullWMs += ms;
+                    else profPullLMs += ms;
+                    ++profPullWaves;
+                }
+            };
+
+            if (liveLossCount[layer] == 0) {
+                if (cached[layer]) {
+                    cachedTotal -= sparseBuckets[layer].size();
+                    std::vector<Index>().swap(sparseBuckets[layer]);
+                    cached[layer] = false;
+                }
+                changed.clear();
+            } else if (!cached[layer] && liveLossCount[layer] >= refineDenseCut) {
+                // Dense layer: parallel linear scan of dtmPlanes[loser] (zero bucket memory!).
+                const auto t0 = doProf ? RefClock::now() : RefClock::time_point{};
+                changed.clear();
                 std::atomic<uint64_t> next{0};
                 const auto& arr = dtmPlanes[loser];
                 parallel_workers(threads, [&](int tid) {
-                    auto& u = ups[tid];
+                    auto& u = evalUps[tid];
+                    u.clear();
                     constexpr uint64_t batch = 4096;
                     for (uint64_t start; (start = next.fetch_add(batch, std::memory_order_relaxed)) < count;) {
                         const uint64_t stop = std::min(count, start + batch);
                         for (uint64_t i = start; i < stop; ++i) {
                             const uint16_t code = arr[i];
-                            if (!relevant(code, false) || unsigned(code & kDtmPly) != layer) continue;
+                            if ((code & (kDtmWin | kDtmPly)) != layer) continue;
                             uint16_t nw = 0;
-                            if (eval_one((Index)i, loser, false, layer, nw)) u.push_back({(Index)i, nw});
+                            if (eval_one(std::false_type{}, std::false_type{}, (Index)i, loser, layer, nullptr, nw))
+                                u.push_back({(Index)i, nw});
                         }
                     }
                 });
                 for (int t = 0; t < threads; ++t) {
-                    for (const auto& u : ups[t]) {
-                        if (u.word == 0xFFFFu) { maxDistance = kDtmPly + 1; break; }
-                        dtmPlanes[loser][u.idx] = u.word;
-                        const unsigned nd = unsigned(u.word & kDtmPly);
-                        if (nd > maxDistance) maxDistance = nd;
-                        changed.push_back(u.idx);
-                        record_refined_loss(nd, u.idx);
+                    for (const auto& u : evalUps[t]) {
+                        if (!commit_update(u.idx, u.word, loser, false)) break;
                     }
                     if (maxDistance > kDtmPly) break;
+                }
+                if (doProf) {
+                    profEvalLMs += std::chrono::duration<double, std::milli>(RefClock::now() - t0).count();
+                    ++profDenseLayers;
+                    ++profFullScans;
                 }
             } else {
                 if (!cached[layer]) {
                     // Single parallel scan to populate a bounded window of upcoming sparse layers!
+                    const auto t0 = doProf ? RefClock::now() : RefClock::time_point{};
                     std::vector<uint8_t> wantFill(kDtmPly + 1, 0);
-                    uint64_t acc = 0;
+                    uint64_t acc = cachedTotal;
                     for (unsigned d = layer; d <= maxDistance && d <= kDtmPly; ++d) {
-                        if (cached[d] || layerCount[d] == 0 || layerCount[d] >= refineDenseCut) continue;
-                        if (d > layer && acc + layerCount[d] > refineWindowCap) break;
+                        if (cached[d] || liveLossCount[d] == 0 || liveLossCount[d] >= refineDenseCut) continue;
+                        if (d > layer && acc + liveLossCount[d] > refineWindowCap) break;
                         wantFill[d] = 1;
-                        acc += layerCount[d];
-                        sparseBuckets[d].reserve((size_t)layerCount[d]);
+                        acc += liveLossCount[d];
+                        sparseBuckets[d].reserve((size_t)liveLossCount[d]);
                     }
                     struct LocFill {
                         std::vector<std::vector<Index>> b;
@@ -3561,26 +4411,88 @@ bool refine_repetition_dtm_impl(const RetroLayout& layout,
                                 sparseBuckets[d].insert(sparseBuckets[d].end(),
                                                         fills[t].b[d].begin(), fills[t].b[d].end());
                         }
+                        cachedTotal += sparseBuckets[d].size();
                         cached[d] = true;
+                    }
+                    if (doProf) {
+                        profScanMs += std::chrono::duration<double, std::milli>(RefClock::now() - t0).count();
+                        ++profFullScans;
                     }
                 }
                 auto& bucket = sparseBuckets[layer];
+                cachedTotal -= bucket.size();
+                cached[layer] = false;
                 std::sort(bucket.begin(), bucket.end());
                 bucket.erase(std::unique(bucket.begin(), bucket.end()), bucket.end());
                 eval(bucket, loser, false);
                 std::vector<Index>().swap(bucket);
-                cached[layer] = false;
             }
 
-            while (!changed.empty() && maxDistance <= kDtmPly) {
-                propagate(changed, winner, true, layer, pending);
-                eval(pending, winner, true);
+            const uint64_t pullMinChanged = std::max<uint64_t>(8192ull, count / 2048ull);
+            auto run_loser_wave = [&]() {
+                const uint64_t lossTargets = liveLossCount[layer];
+                if (!lossTargets) {
+                    if (doProf) ++profZeroSkips;
+                    changed.clear();
+                    return;
+                }
+                if (allowFusedPull && pullMult > 0 && threads > 1 &&
+                    changed.size() >= pullMinChanged &&
+                    uint64_t(changed.size()) * pullMult >= lossTargets) {
+                    eval_fused_pull(loser, false);
+                } else {
+                    if (doProf) ++profPushWaves;
+                    propagate(changed, loser, false, layer, pending);
+                    eval(pending, loser, false);
+                }
+            };
+
+            for (;;) {
+                while (!changed.empty() && maxDistance <= kDtmPly) {
+                    const uint64_t winTargets = liveWinCount[layer] + (layer < kDtmPly ? liveWinCount[layer + 1] : 0);
+                    if (!winTargets) {
+                        if (doProf) ++profZeroSkips;
+                        break;
+                    }
+                    if (allowFusedPull && pullMult > 0 && threads > 1 &&
+                        changed.size() >= pullMinChanged &&
+                        uint64_t(changed.size()) * pullMult >= winTargets) {
+                        eval_fused_pull(winner, true);
+                    } else {
+                        if (doProf) ++profPushWaves;
+                        propagate(changed, winner, true, layer, pending);
+                        eval(pending, winner, true);
+                    }
+                    if (changed.empty() || maxDistance > kDtmPly) break;
+                    run_loser_wave();
+                }
+                if (recheckAtLayer[layer].empty() || maxDistance > kDtmPly) break;
+                std::vector<Index> recheckWork;
+                recheckWork.swap(recheckAtLayer[layer]);
+                std::sort(recheckWork.begin(), recheckWork.end());
+                recheckWork.erase(std::unique(recheckWork.begin(), recheckWork.end()), recheckWork.end());
+                eval(recheckWork, winner, true);
                 if (changed.empty() || maxDistance > kDtmPly) break;
-                propagate(changed, loser, false, layer, pending);
-                eval(pending, loser, false);
+                run_loser_wave();
             }
-            if (maxDistance > kDtmPly) return false;
+            if (maxDistance > kDtmPly) { capMemo.reset(); return false; }
         }
+        capMemo.reset();
+        for (auto& v : propBlkOut) std::vector<Index>().swap(v);
+        for (auto& v : evalUps) std::vector<RefUp>().swap(v);
+        for (auto& v : evalDcBuf) std::vector<Index>().swap(v);
+        for (auto& v : evalDcLayerBuf) std::vector<DcLayerCand>().swap(v);
+    }
+    if (doProf) {
+        std::fprintf(stderr,
+                     "[prof] dtm-ref-split scan=%.1fms propGen=%.1fms propExt=%.1fms evalL=%.1fms evalW=%.1fms pullL=%.1fms pullW=%.1fms finDc=%.1fms(r=%llu,l=%llu) pull=%llu push=%llu zskip=%llu fullScans=%llu dense=%llu capMemo=%d\n",
+                     profScanMs, profPropGenMs, profPropExtMs, profEvalLMs, profEvalWMs,
+                     profPullLMs, profPullWMs, profFinDcMs,
+                     (unsigned long long)profDcRetryCnt, (unsigned long long)profDcLayerCnt,
+                     (unsigned long long)profPullWaves, (unsigned long long)profPushWaves,
+                     (unsigned long long)profZeroSkips,
+                     (unsigned long long)profFullScans, (unsigned long long)profDenseLayers,
+                     allowCapMemo ? 1 : 0);
     }
     return true;
 }
@@ -3730,15 +4642,17 @@ void compute_dtc_stats_from_sentinel(const RetroLayout& layout,
 void compute_dtm_stats(const RetroLayout& layout,
                        const LargeBuf<uint8_t> (&valid)[2],
                        const LargeBuf<uint16_t> (&dtm)[2],
-                       int threads, StatBlock& st) {
+                       int threads, StatBlock& st, bool* canNarrowOut = nullptr) {
     const uint64_t count = layout.count;
     const bool sym = layout.symmetric;
     st = {};
+    bool canNarrowAll = true;
     for (int s = 0; s < 2; ++s) {
         struct Partial {
             uint64_t lw = 0, norm = 0, zero = 0, inv = 0;
             uint16_t maxD = 0;
             uint64_t maxIdx = 0;
+            bool canNarrow = true;
         };
         std::vector<Partial> parts(threads);
         const uint64_t nChunks = (count + 4095) / 4096;
@@ -3756,6 +4670,7 @@ void compute_dtm_stats(const RetroLayout& layout,
                     if (!bm_get(vArr, srcIdx)) { ++P.inv; continue; }
                     const uint16_t cval = dArr[srcIdx];
                     if (cval == 0) { ++P.zero; continue; }
+                    if ((cval & ~0x087Fu) || cval == 0x0800u) P.canNarrow = false;
                     const uint16_t d = (uint16_t)(cval & 0x7FFu);
                     if (cval & 0x800u) {
                         ++P.lw;
@@ -3773,6 +4688,7 @@ void compute_dtm_stats(const RetroLayout& layout,
             st.normalCount[s] += P.norm;
             st.zeroCount[s] += P.zero;
             st.invalidCount[s] += P.inv;
+            if (!P.canNarrow) canNarrowAll = false;
             if (P.maxD > maxD || (P.maxD == maxD && P.maxD > 0 && P.maxIdx < maxIdx)) {
                 maxD = P.maxD; maxIdx = P.maxIdx;
             }
@@ -3785,6 +4701,7 @@ void compute_dtm_stats(const RetroLayout& layout,
             st.text[s] = format_info_board_text(p.board, s);
         }
     }
+    if (canNarrowOut) *canNarrowOut = canNarrowAll;
 }
 
 // ---------------------------------------------------------------------------
@@ -4110,24 +5027,44 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                         }
                         if (buildValid) bm_set(valid[s].data(), i);
                         RetroSeed seed;
-                        layout.for_each_legal_move(
-                            p, s,
-                            [&](uint8_t cap, int from, int to) {
-                                const uint16_t code = fast_capture(cap, s ^ 1, p, from, to);
-                                if (code == 0 || code == kBlocked) seed.blocked = true;
-                                else if (code & kWin) {
-                                    if (needDist) seed.longest = std::max(seed.longest, uint16_t(code & kDistance));
-                                } else {
-                                    const uint16_t distance = needDist ? uint16_t((code & kDistance) + 1) : 2u;
-                                    if (!seed.shortest || distance < seed.shortest) seed.shortest = distance;
-                                }
-                            },
-                            [&](uint8_t grp, uint8_t slot, int, int to) {
-                                const auto& gr = layout.group[grp];
-                                if (gr.moves[(size_t(p.rank[grp]) * gr.pieceCount + slot) * 90 + to] == kNoRank)
-                                    seed.blocked = true;
-                                else ++seed.quiet;
-                            });
+                        if (!needDist) {
+                            layout.for_each_legal_move(
+                                p, s,
+                                [&](uint8_t cap, int from, int to) -> bool {
+                                    const uint16_t code = fast_capture(cap, s ^ 1, p, from, to);
+                                    if (code == 0 || code == kBlocked) seed.blocked = true;
+                                    else if (!(code & kWin)) {
+                                        seed.shortest = 2u;
+                                        return false; // First winning capture fixes DTC seed to (kWin|2, deg=0xFF)
+                                    }
+                                    return true;
+                                },
+                                [&](uint8_t grp, uint8_t slot, int, int to) {
+                                    const auto& gr = layout.group[grp];
+                                    if (gr.moves[(size_t(p.rank[grp]) * gr.pieceCount + slot) * 90 + to] == kNoRank)
+                                        seed.blocked = true;
+                                    else ++seed.quiet;
+                                });
+                        } else {
+                            layout.for_each_legal_move(
+                                p, s,
+                                [&](uint8_t cap, int from, int to) {
+                                    const uint16_t code = fast_capture(cap, s ^ 1, p, from, to);
+                                    if (code == 0 || code == kBlocked) seed.blocked = true;
+                                    else if (code & kWin) {
+                                        seed.longest = std::max(seed.longest, uint16_t(code & kDistance));
+                                    } else {
+                                        const uint16_t distance = uint16_t((code & kDistance) + 1);
+                                        if (!seed.shortest || distance < seed.shortest) seed.shortest = distance;
+                                    }
+                                },
+                                [&](uint8_t grp, uint8_t slot, int, int to) {
+                                    const auto& gr = layout.group[grp];
+                                    if (gr.moves[(size_t(p.rank[grp]) * gr.pieceCount + slot) * 90 + to] == kNoRank)
+                                        seed.blocked = true;
+                                    else ++seed.quiet;
+                                });
+                        }
                         if (!repRules && (seed.shortest > kDistance || (!seed.quiet && seed.longest == kDistance))) {
                             overflow.store(true, std::memory_order_relaxed);
                             seed.blocked = true;
@@ -4648,6 +5585,51 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         return true;
     }
 
+    // All-draw shortcut: when DTC has zero wins and zero losses for both sides, DTM is
+    // strictly identical (all valid positions are draw=0). Skip DTM allocation/solving,
+    // emit the 72-byte empty .lzdtm + .info directly, and register a 0-byte allZero dep.
+    const bool allDraw =
+        dtcStat.longwinCount[0] == 0 && dtcStat.normalCount[0] == 0 &&
+        dtcStat.longwinCount[1] == 0 && dtcStat.normalCount[1] == 0;
+    if (allDraw) {
+        wdl[0].reset(); wdl[1].reset();
+        valid[0].reset(); valid[1].reset();
+        dtmInit[0].reset(); dtmInit[1].reset();
+        quietInit[0].reset(); quietInit[1].reset();
+        dtmWdl[0].reset(); dtmWdl[1].reset();
+        seedCache.close();
+        const std::string dtmPath = "dtm/" + name + ".lzdtm";
+        const bool dtmEmpty[2] = {true, true};
+        BlockProducer emptyProd = [](unsigned, uint32_t, uint8_t* dst, size_t len) { std::memset(dst, 0, len); };
+        if (!write_lzdt_stream(dtmPath, 0xC7B382A6u, count, streamCount, dtmEmpty,
+                               emptyProd, auxKey, 1, 0, nullptr, nullptr, 0)) {
+            errOut = "write .lzdtm failed";
+            return false;
+        }
+        if (!write_file_simple("dtm/" + name + ".info", build_stat_block(dtcStat))) {
+            errOut = "write dtm .info failed: " + name;
+            return false;
+        }
+        deps.register_disk_path(pack_material_key(sig), dtmPath);
+        if (const char* dumpDtm = std::getenv("XQ_DUMP_DTM")) {
+            std::vector<uint16_t> zeros(16384, 0);
+            for (int s2 = 0; s2 < kStreams; ++s2) {
+                const std::string p = std::string(dumpDtm) + name + ".s" + (char)('0' + s2);
+                FILE* f = std::fopen(p.c_str(), "wb");
+                if (!f) continue;
+                for (uint64_t rem = count; rem > 0;) {
+                    const size_t n = (size_t)std::min<uint64_t>(rem, zeros.size());
+                    std::fwrite(zeros.data(), sizeof(uint16_t), n, f);
+                    rem -= n;
+                }
+                std::fclose(f);
+            }
+        }
+        deps.store_all_zero(sig, sym, cfg, parentRefs);
+        prof_mark("retro:dtm-alldraw");
+        return true;
+    }
+
     // ---- Phase A3: DTM ----
     LargeBuf<uint16_t> dtm[2];
     if (!repRules) {
@@ -4798,7 +5780,8 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         auto refineDtm = [&](auto& views) {
             return refine_repetition_dtm_impl<Index, SingleStream>(
                 layout, views, genCfg.thinkDoubleChase, fast_capture, threads,
-                captureSummary.bytes() ? &captureSummary : nullptr);
+                captureSummary.bytes() ? &captureSummary : nullptr,
+                remDegBudget - captureSummary.bytes());
         };
         if (!(rankedRepDtm ? refineDtm(indexedViews) : refineDtm(denseViews))) {
             errOut = "retrograde distance overflow (repetition DTM refine)";
@@ -4823,12 +5806,13 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
         return rankedRepDtm || dtm_class(s, i) == 3 ? 0xFFFFu : 0u;
     };
     StatBlock dtmStat;
+    bool dtmCanNarrow = true;
     const bool dtmHasSentinel = !repRules || !genCfg.packInvalidDist || rankedRepDtm;
     if (dtmHasSentinel) {
         // Compute DTM stats directly from 0xFFFF illegal markers (zero valid[] needed!).
         dtmStat = {};
         for (int s = 0; s < 2; ++s) {
-            struct Partial { uint64_t lw = 0, norm = 0, zero = 0, inv = 0; uint16_t maxD = 0; uint64_t maxIdx = 0; };
+            struct Partial { uint64_t lw = 0, norm = 0, zero = 0, inv = 0; uint16_t maxD = 0; uint64_t maxIdx = 0; bool canNarrow = true; };
             std::vector<Partial> parts(threads);
             const uint64_t nChunks = (count + 4095) / 4096;
             std::atomic<uint64_t> next{0};
@@ -4845,6 +5829,7 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
                         if (raw == 0xFFFFu) { ++P.inv; continue; }
                         const uint16_t cval = raw & (kDtmWin | kDtmPly);
                         if (cval == 0) { ++P.zero; continue; }
+                        if ((cval & ~0x087Fu) || cval == 0x0800u) P.canNarrow = false;
                         const uint16_t d = (uint16_t)(cval & 0x7FFu);
                         if (cval & 0x800u) {
                             ++P.lw;
@@ -4859,6 +5844,7 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
             for (const auto& P : parts) {
                 dtmStat.longwinCount[s] += P.lw; dtmStat.normalCount[s] += P.norm;
                 dtmStat.zeroCount[s] += P.zero; dtmStat.invalidCount[s] += P.inv;
+                if (!P.canNarrow) dtmCanNarrow = false;
                 if (P.maxD > maxD || (P.maxD == maxD && P.maxD > 0 && P.maxIdx < maxIdx)) {
                     maxD = P.maxD; maxIdx = P.maxIdx;
                 }
@@ -4881,7 +5867,7 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
             }
         }
     } else {
-        compute_dtm_stats(layout, valid, dtm, threads, dtmStat);
+        compute_dtm_stats(layout, valid, dtm, threads, dtmStat, &dtmCanNarrow);
         if (!genCfg.packInvalidDist) { valid[0].reset(); valid[1].reset(); }
     }
 
@@ -4971,7 +5957,15 @@ bool run_backend_a(const MaterialSignature& sig, const RankConfig& cfg,
     }
 
     // Hand off finished DTM planes to DepStore (evicted immediately if parentRefs == 0).
-    if (!rankedDtm && !rankedRepDtm) deps.store_from_ram(sig, sym, cfg, dtm, parentRefs, genCfg.threads);
+    if (!rankedDtm && !rankedRepDtm) {
+        DepStore::RamHint hint;
+        hint.known = true;
+        hint.canNarrow = dtmCanNarrow;
+        hint.nonZero[0] = dtmStat.longwinCount[0] + dtmStat.normalCount[0];
+        hint.nonZero[1] = dtmStat.longwinCount[1] + dtmStat.normalCount[1];
+        hint.allZero = (hint.nonZero[0] == 0 && (sym || hint.nonZero[1] == 0));
+        deps.store_from_ram(sig, sym, cfg, dtm, parentRefs, genCfg.threads, hint);
+    }
     return true;
 }
 
@@ -5082,7 +6076,7 @@ bool finish_repetition_dtm(const RetroLayout& layout, const MaterialSignature& s
         releaseWdl();
         prof_mark("rep:dtm-seed");
         if (!refine_repetition_dtm_impl<Index, Single>(layout, planes, cfg.thinkDoubleChase, capture, threads,
-                summary.bytes() ? &summary : nullptr)) {
+                summary.bytes() ? &summary : nullptr, extra - summary.bytes())) {
             error = "repetition DTM refinement failed";
             return false;
         }
@@ -5109,8 +6103,9 @@ bool finish_repetition_dtm(const RetroLayout& layout, const MaterialSignature& s
         return slot == UINT64_MAX ? 0xFFFFu : distances[stream][slot];
     };
     StatBlock stat{};
+    bool canNarrowAll = true;
     for (int s = 0; s < 2; ++s) {
-        struct Partial { uint64_t win = 0, loss = 0, draw = 0, invalid = 0, index = 0; uint16_t max = 0; };
+        struct Partial { uint64_t win = 0, loss = 0, draw = 0, invalid = 0, index = 0; uint16_t max = 0; bool canNarrow = true; };
         std::vector<Partial> partial(threads);
         std::atomic<uint64_t> next{0};
         const int stream = sym ? 0 : s;
@@ -5122,6 +6117,7 @@ bool finish_repetition_dtm(const RetroLayout& layout, const MaterialSignature& s
                     if (word == 0xFFFFu) { ++p.invalid; continue; }
                     const auto value = uint16_t(word & (kDtmWin | kDtmPly));
                     if (!value) { ++p.draw; continue; }
+                    if ((value & ~0x087Fu) || value == 0x0800u) p.canNarrow = false;
                     if (!(value & kDtmWin)) { ++p.loss; continue; }
                     ++p.win;
                     const auto d = uint16_t(value & kDtmPly);
@@ -5132,6 +6128,7 @@ bool finish_repetition_dtm(const RetroLayout& layout, const MaterialSignature& s
         for (const auto& p : partial) {
             stat.longwinCount[s] += p.win; stat.normalCount[s] += p.loss;
             stat.zeroCount[s] += p.draw; stat.invalidCount[s] += p.invalid;
+            if (!p.canNarrow) canNarrowAll = false;
             if (p.max > stat.maxDistance[s] || (p.max == stat.maxDistance[s] && p.index < stat.maxIdx[s])) {
                 stat.maxDistance[s] = p.max; stat.maxIdx[s] = p.index;
             }
@@ -5180,7 +6177,13 @@ bool finish_repetition_dtm(const RetroLayout& layout, const MaterialSignature& s
                 }
             });
         }
-        return deps.store_from_ram(sig, sym, layout.cfg, distances, parentRefs, threads);
+        DepStore::RamHint hint;
+        hint.known = true;
+        hint.canNarrow = canNarrowAll;
+        hint.nonZero[0] = stat.longwinCount[0] + stat.normalCount[0];
+        hint.nonZero[1] = stat.longwinCount[1] + stat.normalCount[1];
+        hint.allZero = (hint.nonZero[0] == 0 && (sym || hint.nonZero[1] == 0));
+        return deps.store_from_ram(sig, sym, layout.cfg, distances, parentRefs, threads, hint);
     }
     return true;
 }

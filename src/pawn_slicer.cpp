@@ -962,7 +962,6 @@ struct SliceGeom {
                                    Index localIdx, int side, Emit&& emit) const {
         RetroLayout::Position p;
         decode<false>(layout, (uint64_t)localIdx, p);
-        const auto& geo = retro_geo();
         const uint8_t piv = layout.pivotGroup;
         const uint16_t pivCanon = layout.pivotCanonical;
         const bool twoBoards = layout.group[piv].rows[p.rank[piv]].mirror != p.rank[piv];
@@ -991,9 +990,11 @@ struct SliceGeom {
                 const auto& st = gr.reverse[j];
                 // Skip cross-slice pawn pushes (from and to have different board ranks!).
                 if ((g == 4 || g == 9) && rank_of(st.from) != rank_of(st.to)) continue;
-                if (p.board.sq[st.from]) continue;
+                if (p.board.sq[st.from]) {
+                    if (st.blocker <= -2) j += (uint32_t)(-2 - st.blocker);
+                    continue;
+                }
                 if (st.blocker >= 0 && p.board.sq[st.blocker]) continue;
-                if (st.blocker == -2 && p.occupied.intersects(geo.routes[st.from][st.to].between)) continue;
 
                 const uint16_t normal = uint16_t(st.pair);
                 const uint16_t reflected = uint16_t(st.pair >> 16);
