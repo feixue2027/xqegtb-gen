@@ -218,8 +218,11 @@ public:
 
     // Batch probe: given (index, stream) queries for one DepTable, resolves all of them
     // in sorted block order (near 100% cache hit rate for disk-backed deps).
+    // When `probeThreads > 1` and the dep is disk-backed, decompresses distinct 32 KiB
+    // blocks in parallel across `probeThreads` workers.
     void probe_batch(const DepTable& dep, int stream,
-                     const uint64_t* indices, uint16_t* results, size_t n);
+                     const uint64_t* indices, uint16_t* results, size_t n,
+                     int probeThreads = 1);
 
     uint64_t ram_used_bytes() const { return ramUsedBytes_; }
     void clear();
@@ -293,6 +296,84 @@ struct BatchCaptureResolver {
                     }
                 }
                 q.clear();
+            }
+        }
+    }
+
+    // Parallel resolve across per-thread resolvers: eliminates main-thread queue merge
+    // copy, runs probe_batch() concurrently across (pc, stream) tasks (or parallel
+    // LZ4 block decompression when only 1 task is active), and reduces results into
+    // `slots[]` race-free without contending on shared SlotSummary entries.
+    static void resolve_parallel(std::vector<BatchCaptureResolver>& resolvers,
+                                 const CaptureTarget capTargets[16], DepStore& deps,
+                                 bool forDtm, SlotSummary* slots, int threads) {
+        struct Task {
+            int pc;
+            int st;
+            size_t totalN;
+            std::vector<uint32_t> slotIds;
+            std::vector<uint16_t> codes;
+        };
+        std::vector<Task> tasks;
+        tasks.reserve(32);
+        const size_t nRes = resolvers.size();
+        for (int pc = 0; pc < 16; ++pc) {
+            if (!capTargets[pc].dep) continue;
+            for (int st = 0; st < 2; ++st) {
+                size_t tot = 0;
+                for (size_t r = 0; r < nRes; ++r) tot += resolvers[r].queues[pc][st].size();
+                if (tot) tasks.push_back({pc, st, tot, {}, {}});
+            }
+        }
+        if (tasks.empty()) return;
+
+        auto run_task = [&](Task& tk, int innerThreads) {
+            const size_t n = tk.totalN;
+            tk.slotIds.resize(n);
+            tk.codes.resize(n);
+            std::vector<uint64_t> idxs(n);
+            size_t pos = 0;
+            for (size_t r = 0; r < nRes; ++r) {
+                auto& q = resolvers[r].queues[tk.pc][tk.st];
+                for (const auto& pq : q) {
+                    tk.slotIds[pos] = pq.slotIdx;
+                    idxs[pos] = pq.childIdx;
+                    ++pos;
+                }
+                q.clear();
+            }
+            deps.probe_batch(*capTargets[tk.pc].dep, tk.st, idxs.data(), tk.codes.data(), n, innerThreads);
+        };
+
+        if (threads <= 1 || tasks.size() == 1) {
+            const int innerT = (tasks.size() == 1 && threads > 1) ? threads : 1;
+            for (auto& tk : tasks) run_task(tk, innerT);
+        } else {
+            const int workers = (int)std::min<size_t>((size_t)threads, tasks.size());
+            std::atomic<size_t> nextTask{0};
+            parallel_workers(workers, [&](int) {
+                for (size_t ti; (ti = nextTask.fetch_add(1, std::memory_order_relaxed)) < tasks.size();) {
+                    run_task(tasks[ti], 1);
+                }
+            });
+        }
+
+        // Race-free deterministic reduction into shared `slots[]`.
+        for (const auto& tk : tasks) {
+            const size_t n = tk.totalN;
+            const uint32_t* sids = tk.slotIds.data();
+            const uint16_t* cds = tk.codes.data();
+            for (size_t i = 0; i < n; ++i) {
+                auto& s = slots[sids[i]];
+                const uint16_t code = cds[i];
+                if (code == 0 || code == kBlocked) {
+                    s.blocked = 1;
+                } else if (code & kWin) {
+                    if (forDtm) s.longest = std::max(s.longest, uint16_t(code & kDistance));
+                } else {
+                    const uint16_t d = forDtm ? (uint16_t)((code & kDistance) + 1) : 2u;
+                    if (!s.shortest || d < s.shortest) s.shortest = d;
+                }
             }
         }
     }

@@ -880,15 +880,7 @@ bool external_wu_beal_pass(const RetroLayout& layout,
                             }
                         }
                     });
-                    BatchCaptureResolver merged;
-                    for (int t = 0; t < threads; ++t)
-                        for (int pc = 0; pc < 16; ++pc)
-                            for (int st = 0; st < 2; ++st)
-                                if (!resolvers[t].queues[pc][st].empty())
-                                    merged.queues[pc][st].insert(merged.queues[pc][st].end(),
-                                                                 resolvers[t].queues[pc][st].begin(),
-                                                                 resolvers[t].queues[pc][st].end());
-                    merged.resolve(capTargets, deps, forDtm, slots.data());
+                    BatchCaptureResolver::resolve_parallel(resolvers, capTargets, deps, forDtm, slots.data(), threads);
                     for (uint64_t rel = 0; rel < macroLen; ++rel) {
                         const uint64_t gi = sh.start + macroLo + rel;
                         for (int s = 0; s < kStreams; ++s) {

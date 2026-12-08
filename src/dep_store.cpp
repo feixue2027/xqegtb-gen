@@ -837,7 +837,8 @@ uint16_t DepStore::probe_capture(const DepTable& dep, int stream, bool flipped,
 }
 
 void DepStore::probe_batch(const DepTable& dep, int stream,
-                           const uint64_t* indices, uint16_t* results, size_t n) {
+                           const uint64_t* indices, uint16_t* results, size_t n,
+                           int probeThreads) {
     if (n == 0) return;
     if (dep.allZero) {
         std::memset(results, 0, n * sizeof(uint16_t));
@@ -869,6 +870,35 @@ void DepStore::probe_batch(const DepTable& dep, int stream,
         return;
     }
     // Group sorted requests by 32 KiB blockIdx: 1 lock + 1 lookup/decompress per block!
+    if (probeThreads > 1 && n >= 4096) {
+        struct BlockRun { uint32_t blk; size_t beg; size_t end; };
+        std::vector<BlockRun> runs;
+        runs.reserve(std::min<size_t>(n, 4096));
+        for (size_t i = 0; i < n;) {
+            const uint32_t blk = (uint32_t)(reqs[i].idx / kDepBlockEntries);
+            size_t j = i + 1;
+            while (j < n && (uint32_t)(reqs[j].idx / kDepBlockEntries) == blk) ++j;
+            runs.push_back({blk, i, j});
+            i = j;
+        }
+        if (runs.size() >= 4) {
+            const int workers = (int)std::min<size_t>((size_t)probeThreads, runs.size());
+            std::atomic<size_t> nextRun{0};
+            parallel_workers(workers, [&](int) {
+                std::vector<DepLruCache::BlockReq> blkReqs;
+                for (size_t ri; (ri = nextRun.fetch_add(1, std::memory_order_relaxed)) < runs.size();) {
+                    const auto& r = runs[ri];
+                    const size_t runLen = r.end - r.beg;
+                    blkReqs.resize(runLen);
+                    for (size_t k = 0; k < runLen; ++k) {
+                        blkReqs[k] = {(uint32_t)(reqs[r.beg + k].idx % kDepBlockEntries), reqs[r.beg + k].orig};
+                    }
+                    lru_.read_block_batch(dep, st, r.blk, blkReqs.data(), runLen, results);
+                }
+            });
+            return;
+        }
+    }
     thread_local std::vector<DepLruCache::BlockReq> blkReqs;
     for (size_t i = 0; i < n;) {
         const uint32_t blk = (uint32_t)(reqs[i].idx / kDepBlockEntries);

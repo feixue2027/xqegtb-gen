@@ -63,6 +63,11 @@ public:
     inline void prefetch(uint64_t index) const {
         __builtin_prefetch(&blocks_[index / 448], 0, 0);
     }
+    inline bool contains(uint64_t index) const {
+        const auto& row = blocks_[index / 448];
+        const unsigned offset = unsigned(index % 448);
+        return (row.bits[offset / 64] & (uint64_t(1) << (offset % 64))) != 0;
+    }
     uint64_t slot(uint64_t index) const {
         const auto& row = blocks_[index / 448];
         const unsigned offset = unsigned(index % 448);
