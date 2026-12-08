@@ -60,6 +60,9 @@ public:
     uint64_t size() const { return size_; }
     uint64_t bytes() const { return blocks_.size() * sizeof(Block); }
     uint64_t block_prefix(uint64_t blockIdx) const { return blocks_[blockIdx].prefix; }
+    inline void prefetch(uint64_t index) const {
+        __builtin_prefetch(&blocks_[index / 448], 0, 0);
+    }
     uint64_t slot(uint64_t index) const {
         const auto& row = blocks_[index / 448];
         const unsigned offset = unsigned(index % 448);
@@ -69,6 +72,43 @@ public:
         uint64_t rank = row.prefix + popcnt64(row.bits[word] & (bit - 1));
         for (unsigned i = 0; i < word; ++i) rank += popcnt64(row.bits[i]);
         return rank;
+    }
+
+    // Sequential range scan over included indices in [lo, hi) using 64-bit word ctz:
+    // zero divisions and zero popcounts in full blocks, skips all invalid slots.
+    template<class Fn>
+    inline void for_each_in_range(uint64_t lo, uint64_t hi, Fn&& fn) const {
+        if (lo >= hi || !size_) return;
+        const uint64_t bLo = lo / 448;
+        const uint64_t bHi = (hi - 1) / 448;
+        for (uint64_t b = bLo; b <= bHi; ++b) {
+            const auto& row = blocks_[b];
+            const uint64_t blockBase = b * 448;
+            const unsigned offLo = (b == bLo) ? unsigned(lo - blockBase) : 0u;
+            const unsigned offHi = (b == bHi) ? unsigned(hi - blockBase) : 448u;
+            const unsigned wLo = offLo >> 6;
+            const unsigned wHi = (offHi - 1u) >> 6;
+            uint64_t s = row.prefix;
+            for (unsigned w = 0; w < wLo; ++w) s += popcnt64(row.bits[w]);
+            for (unsigned w = wLo; w <= wHi; ++w) {
+                uint64_t mask = row.bits[w];
+                if (w == wLo && (offLo & 63u)) {
+                    const uint64_t pre = (uint64_t(1) << (offLo & 63u)) - 1u;
+                    s += popcnt64(mask & pre);
+                    mask &= ~pre;
+                }
+                if (w == wHi && (offHi & 63u)) {
+                    mask &= (uint64_t(1) << (offHi & 63u)) - 1u;
+                }
+                const uint64_t wordBase = blockBase + (uint64_t(w) << 6);
+                while (mask) {
+                    const unsigned bit = (unsigned)__builtin_ctzll(mask);
+                    fn(wordBase + bit, s);
+                    ++s;
+                    mask &= mask - 1u;
+                }
+            }
+        }
     }
 };
 
